@@ -69,6 +69,12 @@ Result<std::unique_ptr<CudaDevice>> CudaDevice::create(int index, const Librarie
         return errors::unavailable("{} (compute capability {}.{}) is older than the minimum 7.5", properties.name,
                                    properties.major, properties.minor);
     }
+    device->kernel_arch_ = std::min(mmq_code_arch(), flash_code_arch());
+    if (device->kernel_arch_ == 0) {
+        return errors::unavailable("{} (compute capability {}.{}): ii's kernels were not built for it (no real code or "
+                                   "older PTX in CMAKE_CUDA_ARCHITECTURES)",
+                                   properties.name, properties.major, properties.minor);
+    }
 
     std::size_t free = 0;
     std::size_t total = 0;

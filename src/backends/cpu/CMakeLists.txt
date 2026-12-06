@@ -6,6 +6,7 @@ ii_add_component(backend_cpu SOURCES
     conv.cpp
     cpu_backend.cpp
     elementwise.cpp
+    fused_linear.cpp
     gemm.cpp
     movement.cpp
     llm_ops.cpp

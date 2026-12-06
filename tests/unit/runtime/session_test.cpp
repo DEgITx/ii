@@ -377,7 +377,7 @@ TEST(SessionTest, ProfilesSteps) {
     const std::string trace = to_chrome_trace(runs);
     EXPECT_THAT(trace, HasSubstr("\"traceEvents\""));
     EXPECT_THAT(trace, HasSubstr("\"name\": \"run 1\""));
-    EXPECT_THAT(trace, HasSubstr("\"name\": \"linear\""));
+    EXPECT_THAT(trace, HasSubstr("\"name\": \"" + profile.steps[0].op + "\""));  // linear + relu: fused_linear
 }
 
 TEST(SessionTest, CompileErrors) {

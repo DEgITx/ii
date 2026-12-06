@@ -32,6 +32,10 @@ struct Options {
     bool tf32 = false;
     /// "cuda.graphs=0": no CUDA graphs (the runtime then launches every kernel of every run).
     bool graphs = true;
+    /// "cuda.mmq=0": products of block-quantized weights with many rows of x decode the weights to f16 and multiply
+    /// on cuBLASLt with x rounded to f16, instead of the int8 tensor-core kernel with x quantized to int8 per 32
+    /// elements (faster; the precision of ii-cpu's quantized products).
+    bool mmq = true;
     /// "cuda.autotune=0": no measurements (cuBLASLt's first algorithm, the default warps per weight row, the
     /// device's nominal figures for the planner) and no cache file.
     bool autotune = true;
@@ -58,6 +62,10 @@ public:
     int sm_count() const noexcept { return sm_count_; }
     /// e.g. 120 for compute capability 12.0.
     int compute_capability() const noexcept { return compute_capability_; }
+    /// The architecture ii's kernels run as on this device: compute_capability() when the build has real code for it,
+    /// else that of the PTX the driver compiled (older: the instructions of newer GPUs, tensor cores among them, are
+    /// compiled out). Gates the tensor-core kernels.
+    int kernel_arch() const noexcept { return kernel_arch_; }
     const Libraries& libraries() const noexcept { return libraries_; }
     cublasLtHandle_t blas() const noexcept { return blas_; }
     const Options& options() const noexcept { return options_; }
@@ -78,6 +86,7 @@ private:
     backend::DeviceInfo info_;
     int sm_count_ = 1;
     int compute_capability_ = 0;
+    int kernel_arch_ = 0;
     cublasLtHandle_t blas_ = nullptr;
     std::unique_ptr<TuningCache> tuning_;
 };

@@ -424,6 +424,213 @@ cudaError_t launch_gemv(float* y, const float* x, const void* w, const float* bi
     return cudaGetLastError();
 }
 
+// --- weight_gemv_fused ----------------------------------------------------------------------------------------------
+
+/// First block of every matrix of a fused launch (the blocks of matrix m are [first[m], first[m + 1])).
+struct FusedBlocks {
+    unsigned first[kGemvMatrices + 1] = {};
+};
+
+__device__ __forceinline__ float silu(float v) {
+    return v / (1.0f + __expf(-v));
+}
+
+/// gelu with the tanh approximation: 0.5 v (1 + tanh(sqrt(2 / pi) (v + 0.044715 v^3))).
+__device__ __forceinline__ float gelu_tanh(float v) {
+    return 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+}
+
+/// gemv_kernel for the matrices of a fused_linear node: the blocks of each matrix one after another (or, gated, the
+/// gate and up rows of a feature in the same warp), the sum of squares of x accumulated on the way when x is
+/// normalized (the norm then scales the dot products: (x / r) . w = (x . w) / r), and the epilogue applied where the
+/// result is written. Rows of x past `p.rows` (a launch for fewer rows than kRows) are skipped.
+template <class L, int kRows, bool kGated>
+__global__ void __launch_bounds__(kGemvWarps * 32)
+    gemv_fused_kernel(GemvParams p, FusedBlocks blocks, std::int64_t row_bytes, int split) {
+    constexpr int kValues = kRows * (kGated ? 3 : 2);  // dot products (gate and up when gated) and sums of squares
+    __shared__ float partial[kGemvWarps][kValues];
+    const int lane = threadIdx.x % 32;
+    const int warp = static_cast<int>(threadIdx.x / 32);
+    const int part = lane & 3;
+    const int sub = warp % split;
+    int m = 0;
+    if constexpr (!kGated) {
+        while (m + 1 < p.count && blockIdx.x >= blocks.first[m + 1]) {
+            ++m;
+        }
+    }
+    const std::int64_t n = p.matrices[m].n;
+    const std::int64_t j =
+        static_cast<std::int64_t>(blockIdx.x - blocks.first[m]) * (kGemvWarps / split) + warp / split;
+    const bool valid = j < n;
+    const std::int64_t k = p.k;
+    const auto* row = static_cast<const std::uint8_t*>(p.matrices[m].w) + (valid ? j : 0) * row_bytes;
+    [[maybe_unused]] const auto* up_row =
+        kGated ? static_cast<const std::uint8_t*>(p.matrices[1].w) + (valid ? j : 0) * row_bytes : nullptr;
+    const std::int64_t units = k / 32;
+    const int first = first_group<L>(part);
+    const int second = second_group<L>(part);
+    const bool norm = p.norm;
+    const float* scale = p.scale;
+    const int rows = p.rows;
+    float acc[kRows];
+    [[maybe_unused]] float up[kRows];
+    float squares[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        acc[r] = 0.0f;
+        up[r] = 0.0f;
+        squares[r] = 0.0f;
+    }
+    for (std::int64_t u = valid ? sub * 8 + (lane >> 2) : units; u < units; u += 8 * split) {
+        float v[8];
+        decode_part<L>(row, u, part, v);
+        [[maybe_unused]] float vu[8];
+        if constexpr (kGated) {
+            decode_part<L>(up_row, u, part, vu);
+        }
+        float4 ga = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        float4 gc = ga;
+        if (norm && scale != nullptr) {
+            ga = *reinterpret_cast<const float4*>(scale + u * 32 + first);
+            gc = *reinterpret_cast<const float4*>(scale + u * 32 + second);
+        }
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            if (r >= rows) {
+                break;
+            }
+            const float* xr = p.x + r * k + u * 32;
+            float4 a = *reinterpret_cast<const float4*>(xr + first);
+            float4 c = *reinterpret_cast<const float4*>(xr + second);
+            if (norm) {
+                float s = a.x * a.x;
+                s = fmaf(a.y, a.y, s);
+                s = fmaf(a.z, a.z, s);
+                s = fmaf(a.w, a.w, s);
+                s = fmaf(c.x, c.x, s);
+                s = fmaf(c.y, c.y, s);
+                s = fmaf(c.z, c.z, s);
+                s = fmaf(c.w, c.w, s);
+                squares[r] += s;
+                a = make_float4(a.x * ga.x, a.y * ga.y, a.z * ga.z, a.w * ga.w);
+                c = make_float4(c.x * gc.x, c.y * gc.y, c.z * gc.z, c.w * gc.w);
+            }
+            float sum = v[0] * a.x;
+            sum = fmaf(v[1], a.y, sum);
+            sum = fmaf(v[2], a.z, sum);
+            sum = fmaf(v[3], a.w, sum);
+            sum = fmaf(v[4], c.x, sum);
+            sum = fmaf(v[5], c.y, sum);
+            sum = fmaf(v[6], c.z, sum);
+            sum = fmaf(v[7], c.w, sum);
+            acc[r] += sum;
+            if constexpr (kGated) {
+                float sum_up = vu[0] * a.x;
+                sum_up = fmaf(vu[1], a.y, sum_up);
+                sum_up = fmaf(vu[2], a.z, sum_up);
+                sum_up = fmaf(vu[3], a.w, sum_up);
+                sum_up = fmaf(vu[4], c.x, sum_up);
+                sum_up = fmaf(vu[5], c.y, sum_up);
+                sum_up = fmaf(vu[6], c.z, sum_up);
+                sum_up = fmaf(vu[7], c.w, sum_up);
+                up[r] += sum_up;
+            }
+        }
+    }
+    const auto add = [](float a, float b) { return a + b; };
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        acc[r] = warp_reduce(acc[r], add);
+        if constexpr (kGated) {
+            up[r] = warp_reduce(up[r], add);
+        }
+        if (norm) {
+            squares[r] = warp_reduce(squares[r], add);
+        }
+    }
+    if (split > 1) {
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                partial[warp][r] = acc[r];
+                partial[warp][kRows + r] = squares[r];
+                if constexpr (kGated) {
+                    partial[warp][2 * kRows + r] = up[r];
+                }
+            }
+        }
+        __syncthreads();
+        if (sub != 0) {
+            return;
+        }
+        for (int other = 1; other < split; ++other) {
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                acc[r] += partial[warp + other][r];
+                squares[r] += partial[warp + other][kRows + r];
+                if constexpr (kGated) {
+                    up[r] += partial[warp + other][2 * kRows + r];
+                }
+            }
+        }
+    }
+    if (!valid || lane != 0) {
+        return;
+    }
+    const float* bias = p.matrices[m].bias;
+    const float b = bias != nullptr ? bias[j] : 0.0f;
+    [[maybe_unused]] const float b_up = kGated && p.matrices[1].bias != nullptr ? p.matrices[1].bias[j] : 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        if (r >= rows) {
+            break;
+        }
+        const float inverse = norm ? rsqrtf(squares[r] / static_cast<float>(k) + p.epsilon) : 1.0f;
+        const float y = acc[r] * inverse + b;
+        const std::int64_t at = r * n + j;
+        if constexpr (kGated) {
+            const float u = up[r] * inverse + b_up;
+            p.out[at] = (p.epilogue == GemvEpilogue::kSiluMul ? silu(y) : gelu_tanh(y)) * u;
+        } else if (p.epilogue == GemvEpilogue::kAdd) {
+            p.out[at] = y + p.residual[at];
+        } else {
+            p.matrices[m].y[at] = y;
+        }
+    }
+}
+
+template <class L, int kRows, bool kGated>
+cudaError_t launch_gemv_fused(const GemvParams& p, cudaStream_t stream, int split) {
+    if (split == 0) {
+        std::int64_t features = 0;
+        for (int m = 0; m < p.count; ++m) {
+            features += p.matrices[m].n;
+        }
+        const std::int64_t units = p.k / 32;
+        split = 1;
+        while (split < kGemvWarps && features * split < 2048 && units >= 16 * split) {
+            split *= 2;
+        }
+    }
+    const std::int64_t per_block = kGemvWarps / split;
+    FusedBlocks blocks;
+    const int matrices = kGated ? 1 : p.count;
+    for (int m = 0; m < matrices; ++m) {
+        blocks.first[m + 1] = blocks.first[m] + static_cast<unsigned>((p.matrices[m].n + per_block - 1) / per_block);
+    }
+    for (int m = matrices; m < kGemvMatrices; ++m) {
+        blocks.first[m + 1] = blocks.first[m];
+    }
+    if (blocks.first[matrices] == 0) {
+        return cudaSuccess;
+    }
+    const std::int64_t row_bytes = p.k / L::kBlock * L::kBytes;
+    gemv_fused_kernel<L, kRows, kGated>
+        <<<blocks.first[matrices], kGemvWarps * 32, 0, stream>>>(p, blocks, row_bytes, split);
+    return cudaGetLastError();
+}
+
 // --- dequantize_rows ------------------------------------------------------------------------------------------------
 
 template <class T>
@@ -543,6 +750,35 @@ cudaError_t weight_gemv(float* y, const float* x, const void* w, WeightType type
     return dispatch_weights(type, [&](auto layout) {
         using L = decltype(layout);
         return launch_gemv<L, kGemvRows>(y, x, w, bias, rows, n, k, stream, split);
+    });
+}
+
+cudaError_t weight_gemv_fused(const GemvParams& params, WeightType type, cudaStream_t stream, int split) {
+    const bool gated = params.epilogue == GemvEpilogue::kSiluMul || params.epilogue == GemvEpilogue::kGeluMul;
+    if (params.rows < 1 || params.rows > kGemvRows || params.k % 32 != 0 || params.count < 1 ||
+        params.count > kGemvMatrices || (split != 0 && split != 1 && split != 2 && split != 4) ||
+        (gated && (params.count != 2 || params.matrices[0].n != params.matrices[1].n || params.out == nullptr)) ||
+        (params.epilogue == GemvEpilogue::kAdd &&
+         (params.count != 1 || params.out == nullptr || params.residual == nullptr))) {
+        return cudaErrorInvalidValue;
+    }
+    if (params.norm && params.scale != nullptr && reinterpret_cast<std::uintptr_t>(params.scale) % 16 != 0) {
+        return cudaErrorInvalidValue;  // the scale is read 4 floats at a time
+    }
+    return dispatch_weights(type, [&](auto layout) {
+        using L = decltype(layout);
+        auto launch = [&](auto rows_tag) {
+            constexpr int kRows = decltype(rows_tag)::value;
+            return gated ? launch_gemv_fused<L, kRows, true>(params, stream, split)
+                         : launch_gemv_fused<L, kRows, false>(params, stream, split);
+        };
+        if (params.rows == 1) {
+            return launch(std::integral_constant<int, 1>{});
+        }
+        if (params.rows <= 4) {
+            return launch(std::integral_constant<int, 4>{});
+        }
+        return launch(std::integral_constant<int, kGemvRows>{});
     });
 }
 

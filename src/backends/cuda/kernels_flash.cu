@@ -354,6 +354,10 @@ cudaError_t launch_flash(void* out, const void* q, const void* k, const void* v,
 
 }  // namespace
 
+int flash_code_arch() {
+    return code_arch_of(flash_kernel<__half, __half, 64, false, false, false>);
+}
+
 bool flash_attention_supported(const AttentionParams& p, Scalar q_type, Scalar kv_type, int arch) {
     if (arch < 80 || p.d != p.dv || (p.d != 64 && p.d != 96 && p.d != 128)) {
         return false;
@@ -376,7 +380,9 @@ cudaError_t flash_attention(void* out, const void* q, const void* k, const void*
     case Scalar::kF32:
         return launch_flash<float, float, false, true, true>(out, q, k, v, mask, p, stream);
     case Scalar::kF16:
-        return launch_flash<float, __half, false, true, false>(out, q, k, v, mask, p, stream);
+        // A 16-bit cache: q and the probabilities are rounded to f16 too (one product instead of two; the keys and
+        // values already have f16 precision).
+        return launch_flash<float, __half, false, false, false>(out, q, k, v, mask, p, stream);
     case Scalar::kBF16:
         return launch_flash<float, __nv_bfloat16, false, true, true>(out, q, k, v, mask, p, stream);
     default:

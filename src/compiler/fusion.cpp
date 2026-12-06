@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <format>
 #include <map>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -370,6 +371,321 @@ Result<bool> try_fuse_conv(ir::Graph& graph, ir::Node& conv) {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Linear products
+
+namespace {
+
+bool f32_linear(const ir::Node& node) {
+    return node.op_name() == "linear" && node.input(0)->dtype() == DType::kF32 && node.output()->dtype() == DType::kF32;
+}
+
+/// True when the value is a constant, a graph input or a state, or is produced before position `limit` (nodes
+/// created by the pass itself have no position: not available).
+bool available_before(const ir::Value* value, const std::unordered_map<const ir::Node*, int>& order, int limit) {
+    if (value == nullptr || value->producer() == nullptr) {
+        return true;
+    }
+    const auto it = order.find(value->producer());
+    return it != order.end() && it->second < limit;
+}
+
+/// An extra input of a linear epilogue: the products' shape, one value per feature, or a scalar.
+bool linear_epilogue_operand(const Dims& shape, const Dims& extra) {
+    return extra == shape || extra.empty() || (extra.size() == 1 && !shape.empty() && extra[0] == shape.back());
+}
+
+/// The elementwise node that alone reads all `products` (each of them only there), with the products' shape and an
+/// f32 result, or nullptr.
+ir::Node* linear_epilogue_user(const ir::Graph& graph, const std::vector<ir::Value*>& products) {
+    ir::Node* user = nullptr;
+    for (const ir::Value* product : products) {
+        if (graph.is_graph_result(product) || product->uses().empty() ||
+            !(product->shape() == products.front()->shape())) {
+            return nullptr;
+        }
+        for (const ir::Use& use : product->uses()) {
+            if (user != nullptr && use.node != user) {
+                return nullptr;
+            }
+            user = use.node;
+        }
+    }
+    const ir::OpSchema& op = user->op();
+    const bool chain = user->op_name() == ops::kFusedElementwise;
+    if ((!chain && (!op.has_flag(ir::kOpElementwise) || op.has_flag(ir::kOpInternal) || op.has_flag(ir::kOpRandom))) ||
+        user->num_outputs() != 1 || user->output()->dtype() != DType::kF32 ||
+        !(user->output()->shape() == products.front()->shape())) {
+        return nullptr;
+    }
+    for (const ir::Value* input : user->inputs()) {
+        if (input == nullptr) {
+            return nullptr;
+        }
+        if (std::find(products.begin(), products.end(), input) == products.end() &&
+            !linear_epilogue_operand(products.front()->shape(), input->shape())) {
+            return nullptr;
+        }
+    }
+    return user;
+}
+
+/// The epilogue program of `user`: inputs c_0 ... (the products), then the extra inputs (`extras`, filled here).
+Result<std::string> linear_epilogue_program(const ir::Node& user, const std::vector<ir::Value*>& products,
+                                            std::vector<ir::Value*>& extras) {
+    for (ir::Value* input : user.inputs()) {
+        if (std::find(products.begin(), products.end(), input) == products.end() &&
+            std::find(extras.begin(), extras.end(), input) == extras.end()) {
+            extras.push_back(input);
+        }
+    }
+    ir::Graph program;
+    program.set_name("epilogue");
+    std::unordered_map<const ir::Value*, ir::Value*> mapping;
+    for (std::size_t i = 0; i < products.size(); ++i) {
+        mapping.emplace(products[i], program.add_input(std::format("c{}", i), products[i]->type()));
+    }
+    for (std::size_t j = 0; j < extras.size(); ++j) {
+        mapping.emplace(extras[j], program.add_input(std::format("e{}", j), extras[j]->type()));
+    }
+    ir::Value* result = nullptr;
+    if (user.op_name() == ops::kFusedElementwise) {
+        II_ASSIGN_OR_RETURN(const std::unique_ptr<ir::Graph> body, ops::parse_fused_program(user));
+        std::unordered_map<const ir::Value*, ir::Value*> inner;
+        for (int i = 0; i < user.num_inputs(); ++i) {
+            inner.emplace(body->inputs()[static_cast<std::size_t>(i)], mapping.at(user.input(i)));
+        }
+        for (const auto& node : body->nodes()) {
+            std::vector<ir::Value*> inputs;
+            for (const ir::Value* value : node->inputs()) {
+                inputs.push_back(inner.at(value));
+            }
+            const ir::TensorType type = node->output()->type();
+            ir::Node* copy = program.create_node(node->op(), std::move(inputs), node->attrs(),
+                                                 std::span<const ir::TensorType>(&type, 1));
+            inner.emplace(node->output(), copy->output());
+        }
+        result = inner.at(body->outputs()[0].value);
+    } else {
+        std::vector<ir::Value*> inputs;
+        for (const ir::Value* value : user.inputs()) {
+            inputs.push_back(mapping.at(value));
+        }
+        const ir::TensorType type = user.output()->type();
+        result =
+            program.create_node(user.op(), std::move(inputs), user.attrs(), std::span<const ir::TensorType>(&type, 1))
+                ->output();
+    }
+    program.add_output("y", result);
+    return program.to_text(ir::PrintOptions{-1});
+}
+
+}  // namespace
+
+Result<std::size_t> fuse_linear(ir::Graph& graph, LinearFusionAccept accept) {
+    std::unordered_map<const ir::Node*, int> order;
+    for (const auto& node : graph.nodes()) {
+        order.emplace(node.get(), static_cast<int>(order.size()));
+    }
+    // Groups of f32 linear nodes reading one input with one weight layout, in graph order.
+    std::vector<std::vector<ir::Node*>> groups;
+    {
+        std::map<std::pair<const ir::Value*, bool>, std::size_t> index;
+        for (const auto& node : graph.nodes()) {
+            if (!f32_linear(*node)) {
+                continue;
+            }
+            const auto key =
+                std::make_pair(static_cast<const ir::Value*>(node->input(0)), node->attrs().get_bool("transpose_w"));
+            const auto [it, inserted] = index.emplace(key, groups.size());
+            if (inserted) {
+                groups.emplace_back();
+            }
+            groups[it->second].push_back(node.get());
+        }
+    }
+    std::size_t created = 0;
+    for (std::vector<ir::Node*>& members : groups) {
+        // The node goes where the first product was: every operand must be available there (weights and biases are
+        // normally constants). Members whose operands come later stay apart.
+        const int first = order.at(members.front());
+        std::erase_if(members, [&](const ir::Node* member) {
+            for (int i = 1; i < member->num_inputs(); ++i) {
+                if (!available_before(member->input(i), order, first)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        if (members.size() > 16) {
+            members.resize(16);
+        }
+        if (members.empty()) {
+            continue;
+        }
+        ir::Value* x = members.front()->input(0);
+        std::vector<ir::Value*> products;
+        for (ir::Node* member : members) {
+            products.push_back(member->output());
+        }
+
+        // The norm before the products: rms_norm over the last dimension whose result only they read.
+        ir::Node* norm = nullptr;
+        if (ir::Node* producer = x->producer();
+            producer != nullptr && producer->op_name() == "rms_norm" && !graph.is_graph_result(x) && x->rank() >= 1) {
+            const std::int64_t axis = producer->attrs().get_int("axis", -1);
+            bool only_members = true;
+            for (const ir::Use& use : x->uses()) {
+                only_members = only_members && std::find(members.begin(), members.end(), use.node) != members.end();
+            }
+            if ((axis == -1 || axis == x->rank() - 1) && only_members && x->uses().size() == members.size() &&
+                producer->input(0)->dtype() == DType::kF32) {
+                norm = producer;
+            }
+        }
+        ir::Node* user = linear_epilogue_user(graph, products);
+        if (members.size() < 2 && norm == nullptr && user == nullptr) {
+            continue;
+        }
+
+        Attributes attrs;
+        attrs.set("count", static_cast<std::int64_t>(members.size()));
+        attrs.set("transpose_w", members.front()->attrs().get_bool("transpose_w"));
+        attrs.set("dtype", DType::kF32);
+        std::vector<ir::Value*> inputs = {norm != nullptr ? norm->input(0) : x};
+        if (norm != nullptr) {
+            attrs.set("norm", std::string("rms"));
+            attrs.set("epsilon", norm->attrs().get_float("epsilon", 1e-6));
+            inputs.push_back(norm->input(1));
+        }
+        for (ir::Node* member : members) {
+            inputs.push_back(member->input(1));
+            inputs.push_back(member->input(2));
+        }
+        std::vector<ir::Value*> extras;
+        if (user != nullptr) {
+            II_ASSIGN_OR_RETURN(std::string program, linear_epilogue_program(*user, products, extras));
+            attrs.set("program", std::move(program));
+            inputs.insert(inputs.end(), extras.begin(), extras.end());
+        }
+        // With an epilogue the node replaces the epilogue's node (its extra inputs may come after the products);
+        // without one it goes where the first product was.
+        ir::Node* position = user != nullptr ? user : members.front();
+        std::vector<ir::TensorType> types;
+        types.reserve(products.size());
+        if (user != nullptr) {
+            types.push_back(user->output()->type());
+        } else {
+            for (const ir::Value* product : products) {
+                types.push_back(product->type());
+            }
+        }
+        II_TRY(ir::canonicalize_attributes(ir::builtin_op(ops::kFusedLinear), attrs));
+        ir::Node* fused =
+            graph.create_node(ir::builtin_op(ops::kFusedLinear), std::move(inputs), std::move(attrs), types, position);
+        fused->set_name(members.front()->name());
+        std::vector<ir::Node*> doomed(members.begin(), members.end());
+        if (user != nullptr) {
+            doomed.push_back(user);
+        }
+        if (norm != nullptr) {
+            doomed.push_back(norm);
+        }
+        if (!accept(doomed, *fused)) {
+            ir::Node* unused[] = {fused};
+            graph.erase_nodes(unused);
+            continue;
+        }
+        if (user != nullptr) {
+            if (!user->output()->name().empty()) {
+                fused->output()->set_name(user->output()->name());
+            }
+            graph.replace_all_uses(user->output(), fused->output());
+        } else {
+            for (std::size_t i = 0; i < products.size(); ++i) {
+                if (!products[i]->name().empty()) {
+                    fused->output(static_cast<int>(i))->set_name(products[i]->name());
+                }
+                graph.replace_all_uses(products[i], fused->output(static_cast<int>(i)));
+            }
+        }
+        // Erased nodes leave `order`: a node created later at one of their addresses must have no position.
+        for (const ir::Node* node : doomed) {
+            order.erase(node);
+        }
+        graph.erase_nodes(doomed);
+        ++created;
+    }
+    return created;
+}
+
+Result<std::size_t> fuse_cache_updates(ir::Graph& graph, LinearFusionAccept accept) {
+    std::vector<ir::Node*> writes;
+    for (const auto& node : graph.nodes()) {
+        if (node->op_name() == "slice_update" && is_float(node->input(0)->dtype())) {
+            writes.push_back(node.get());
+        }
+    }
+    std::size_t created = 0;
+    for (ir::Node* write : writes) {
+        // The producers of the update, from the last: cast, permute, rope (each optional, each read only here).
+        ir::Value* x = write->input(1);
+        auto single_producer = [&](const ir::Value* value, std::string_view op) -> ir::Node* {
+            ir::Node* producer = value->producer();
+            return producer != nullptr && producer->op_name() == op && single_use(graph, value) ? producer : nullptr;
+        };
+        std::vector<ir::Node*> replaced;
+        ir::Node* cast = single_producer(x, "cast");
+        if (cast != nullptr && is_float(cast->input(0)->dtype())) {
+            replaced.push_back(cast);
+            x = cast->input(0);
+        }
+        ir::Node* permute = single_producer(x, "permute");
+        if (permute != nullptr) {
+            replaced.push_back(permute);
+            x = permute->input(0);
+        }
+        ir::Node* rope = single_producer(x, "rope");
+        if (rope != nullptr) {
+            replaced.push_back(rope);
+            x = rope->input(0);
+        }
+        if (replaced.empty() || !is_float(x->dtype())) {
+            continue;
+        }
+        Attributes attrs;
+        attrs.set("axis", write->attrs().get_int("axis"));
+        if (permute != nullptr) {
+            attrs.set("perm", permute->attrs().get_ints("perm"));
+        }
+        std::vector<ir::Value*> inputs = {write->input(0), x, write->input(2)};
+        if (rope != nullptr) {
+            attrs.set("rope", true);
+            attrs.set("interleaved", rope->attrs().get_bool("interleaved"));
+            inputs.push_back(rope->input(1));
+            inputs.push_back(rope->input(2));
+        }
+        II_TRY(ir::canonicalize_attributes(ir::builtin_op(ops::kFusedCacheUpdate), attrs));
+        const ir::TensorType type = write->output()->type();
+        ir::Node* fused = graph.create_node(ir::builtin_op(ops::kFusedCacheUpdate), std::move(inputs), std::move(attrs),
+                                            std::span<const ir::TensorType>(&type, 1), write);
+        fused->set_name(write->name());
+        replaced.push_back(write);
+        if (!accept(replaced, *fused)) {
+            ir::Node* unused[] = {fused};
+            graph.erase_nodes(unused);
+            continue;
+        }
+        if (!write->output()->name().empty()) {
+            fused->output()->set_name(write->output()->name());
+        }
+        graph.replace_all_uses(write->output(), fused->output());
+        graph.erase_nodes(replaced);
+        ++created;
+    }
+    return created;
+}
 
 Result<std::size_t> fuse_conv_epilogue(ir::Graph& graph) {
     std::vector<ir::Node*> convs;

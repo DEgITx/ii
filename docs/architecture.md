@@ -314,6 +314,13 @@ import → canonicalize → shape inference → constant folding → DCE/CSE →
   activation, SiLU, a residual addition, a per-channel scale and shift — batch normalization after import) becomes an
   internal `fused_conv` with the chain as its `program`; extra inputs must be per pixel, per channel or scalars.
   ii-cpu applies the program to each output block while it is still in cache; other backends decompose it.
+- **Linear products and KV-cache writes** (`fuse_linear`, `fuse_cache_updates`; after planning and after the graph
+  backends took their parts, so that the planner keeps the freedom to split them across devices): `linear` nodes of
+  one input (q, k, v; gate and up) become one internal `fused_linear` with several products, the `rms_norm` that
+  only they read folds into it, and an elementwise operation reading all its products becomes its epilogue (the
+  residual addition after the output projection, `silu(gate) * up`); `slice_update(cache, cast(permute(rope(x))))`
+  becomes `fused_cache_update`. A fusion is kept only where the plan puts all its nodes on one backend that implements
+  the fused node (ii-cpu and ii-cuda implement `fused_linear`, ii-cuda `fused_cache_update`).
   `CompileOptions::fuse` turns CSE and all fusions off.
 - **Pass invariant**: a pass never changes results beyond tolerance — verified automatically in tests (the graph is
   executed before and after the pass on random inputs).
@@ -718,7 +725,8 @@ minimax polynomials). Accuracy is stated in the header and verified by sweeps ag
   - **Build.** Built where CMake finds a CUDA compiler (`II_BUILD_CUDA`, on by default); on Windows only by the
     MSVC presets, since nvcc needs MSVC as its host compiler — ii built with MinGW or Clang loads the MSVC-built
     plugin (the interface is plain C). Kernels are compiled by nvcc for `CMAKE_CUDA_ARCHITECTURES` (default real
-    code for sm_86/89/120 and PTX for sm_75+). The CUDA runtime is linked statically; cuBLASLt and NVRTC are loaded
+    code for sm_86/89/120 and PTX for sm_75 and sm_80; the tensor-core kernels are gated by the architecture the
+    loaded code was built for, `CudaDevice::kernel_arch()`, not by the device's). The CUDA runtime is linked statically; cuBLASLt and NVRTC are loaded
     when the plugin starts (`cuda.library_path`, the plugin's directory, `CUDA_PATH`, the toolkit ii was built
     with, the system path), so a machine without them or without a GPU gets a plugin that reports itself
     *unavailable* with the reason.
@@ -773,6 +781,34 @@ minimax polynomials). Accuracy is stated in the header and verified by sweeps ag
     preferred and with the planner deciding; Hugging Face models on the GPU match transformers (logits within 8e-6,
     greedy generation, perplexity); offload under memory limits gives the same text. Speed against llama.cpp CUDA:
     `bench/results/stage5-cuda.md`.
+
+  *Part 5.7 (fewer, faster kernels for language models) is implemented:*
+  - **Fused products** (`fused_linear.cpp`, `weight_gemv_fused` in `kernels_quant.cu`): a decoding step of a
+    transformer layer runs its projections in four launches (q / k / v, output projection with the residual
+    addition, gate / up with `silu(gate) * up` or `gelu(gate) * up`, down projection with the residual addition)
+    instead of eleven. One launch covers up to four matrices of one weight type; the rms norm before the products
+    costs nothing extra: each warp accumulates the sum of squares of x while it reads x and scales its dot products
+    by 1 / rms at the end ((x / r) · w = (x · w) / r). Prompts normalize x first, run the product kernels and a
+    generated epilogue.
+  - **Cache writes** (`fused_cache_update`): rope, the permutation, the cast to the cache's type and the write at the
+    position in one kernel (three launches less per layer).
+  - **Decoding attention** (`kernels_llm.cu`): a block holds two query rows of one KV head (grouped heads share each
+    key and value read) and takes 128 keys per step, a key per lane: all loads of a step are issued at once (one
+    memory round trip), the scores of all rows come from one key row, the warps keep an online softmax per row, the
+    values go through a shared tile, and the warps merge in shared memory. The keys are split into steps of 128 over
+    the capacity of the cache (recordable); splits past the keys in use return at once, and with one split in use the
+    kernel writes the result itself (the merge kernel returns). 4–5 µs per layer instead of 9–15.
+  - **Products on int8 tensor cores** (`kernels_mmq.cu`, like llama.cpp's MMQ): prompts with the common block types
+    (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `q4_K`, `q5_K`, `q6_K`) quantize x to int8 per 32 elements once per
+    fused node and multiply with `mma.sync` m16n8k32 (two m16n8k16 for the 16-element scales of `q6_K`); the weights
+    are decoded from their blocks into an int8 tile per K step of 128, the scales applied per block of 32 to f32
+    accumulators. Tiles of 64 x 64 (4 warps) or 128 x 64 (8 warps) for large grids, the next step's data fetched
+    into registers while a step is multiplied, small grids split along K (partial sums added by a second kernel,
+    deterministic). No decoded f16 copy of the weights and no f16 copy of x; the precision is ii-cpu's and
+    llama.cpp's (logits within a KL divergence of ~2e-3 of ii-ref for `q4_k_m`); `cuda.mmq=0` returns to cuBLASLt
+    on decoded f16 weights (KL ~3e-6).
+  - **Prompt attention with a 16-bit cache** rounds q and the probabilities to f16 as well (one tensor-core product
+    instead of two; the keys and values already have f16 precision).
 - **ii-vulkan** — the universal GPU backend (Windows/Linux/Android, all vendors). GLSL → SPIR-V at build time; heavy
   ops (matmul with cooperative matrices, attention, quantized matmul) are hand-written; elementwise chains are
   generated and compiled at runtime (pipeline cache on disk).

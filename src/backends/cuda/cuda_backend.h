@@ -118,6 +118,8 @@ Status launch_elementwise(const ElementwiseModule& module, std::span<const Tenso
 /// The epilogue program of a fused_conv node; with `device` nullptr only checks that it can be generated (and
 /// returns nullptr).
 Result<const ElementwiseModule*> compile_epilogue(const ir::Node& node, const CudaDevice* device);
+/// The same for the epilogue of a fused_linear node.
+Result<const ElementwiseModule*> compile_linear_epilogue(const ir::Node& node, const CudaDevice* device);
 
 /// The weight layout of a float or block-quantized dtype.
 std::optional<WeightType> weight_type_of(DType dtype) noexcept;
@@ -127,11 +129,27 @@ std::optional<WeightType> weight_type_of(DType dtype) noexcept;
 bool is_weight_product(const ir::Node& node);
 Status check_weight_product(const ir::Node& node);
 Result<std::unique_ptr<Kernel>> create_weight_product(const ir::Node& node, const CudaDevice& device);
+/// The kernels of a product with weights of `weights` (block-quantized or 16-bit; f32 x) and of a linear on cuBLASLt
+/// (f32 weights, or 16-bit ones widened first): the products of fused_linear.
+std::unique_ptr<Kernel> make_weight_product_kernel(const CudaDevice& device, DType weights);
+std::unique_ptr<Kernel> make_linear_kernel(const CudaDevice& device, bool widen, bool transpose_w);
+/// True when the weight product kernel takes `weights` with `activations`.
+bool is_weight_dtype(DType activations, DType weights);
+/// Workspace of x quantized for weight_mmq: [m, k] int8, then the scales and sums of its blocks (each region aligned).
+inline std::size_t mmq_workspace(std::int64_t m, std::int64_t k) {
+    return static_cast<std::size_t>(m * k) + 2 * sizeof(float) * static_cast<std::size_t>(m * (k / 32)) + 3 * 256;
+}
+/// Workspace of the partial results of a product split along K (mmq_splits), or 0.
+inline std::size_t mmq_partial_workspace(std::int64_t m, std::int64_t n, std::int64_t k) {
+    const int splits = mmq_splits(m, n, k);
+    return splits > 1 ? sizeof(float) * static_cast<std::size_t>(splits * m * n) + 256 : 0;
+}
 
 void register_elementwise_kernels(CudaBackend& backend);
 void register_gemm_kernels(CudaBackend& backend);
 void register_ops_kernels(CudaBackend& backend);
 void register_llm_kernels(CudaBackend& backend);
+void register_fused_linear_kernels(CudaBackend& backend);
 
 /// Creates the backends of the CUDA devices for a plugin instance.
 Result<std::vector<std::unique_ptr<backend::Backend>>>

@@ -162,8 +162,10 @@ build\windows-msvc\bin\Release\ii bench model.onnx
 `--memory device` keeps inputs and outputs in GPU memory (the time of the model alone), `--memory host` in ordinary
 memory.
 
-Kernels are compiled for `CMAKE_CUDA_ARCHITECTURES` (default `75-virtual;86-real;89-real;120-real`; `native` builds
-for the GPU of the build machine only, which is faster). At run time the plugin needs an NVIDIA driver, cuBLASLt and
+Kernels are compiled for `CMAKE_CUDA_ARCHITECTURES` (default `75-virtual;80-virtual;86-real;89-real;120-real`;
+`native` builds for the GPU of the build machine only, which is faster). A GPU without real code runs the newest PTX
+not newer than it; when that is older than 8.0 on a GPU of 8.0 or newer, the tensor-core kernels (int8 products of
+prompts, flash attention) are off and the plugin warns. At run time the plugin needs an NVIDIA driver, cuBLASLt and
 NVRTC of the toolkit's major version; it finds them in the plugin option `cuda.library_path`, next to the plugin, in
 `CUDA_PATH`, in the toolkit it was built with and on the system's library path (CUDA 13 on Windows keeps its DLLs in
 `bin\x64`, which the plugin also searches). Without them `ii info` lists the plugin as unavailable with the reason.
@@ -178,6 +180,7 @@ Options (`ContextOptions::plugin_options` or `II_PLUGIN_OPTIONS=key=value;key=va
 | `cuda.prefer` | `1`: the device reports itself so fast that the planner gives it everything it supports (tests) |
 | `cuda.graphs` | `0`: no CUDA graphs (repeated runs are otherwise recorded once and replayed) |
 | `cuda.autotune` | `0`: no measurements (cuBLASLt's first algorithm, default kernel parameters, nominal device figures) |
+| `cuda.mmq` | `0`: prompts multiply block-quantized weights decoded to f16 on cuBLASLt (x rounded to f16) instead of on int8 tensor cores (x quantized to int8 per 32 elements, the precision of ii-cpu and llama.cpp) |
 | `cuda.cache` | the autotuning cache file; default `cuda-<device uuid>.json` in ii's cache directory (`II_CACHE_DIR`, `%LOCALAPPDATA%\ii\cache`, `$XDG_CACHE_HOME/ii`); `none`: in memory only |
 | `tensorrt.devices` | `all` (default), indices such as `0,2`, or `none` |
 | `tensorrt.library_path` | a directory with `nvinfer_10.dll` / `libnvinfer.so.10` (searched before `TENSORRT_ROOT`, the TensorRT the plugin was built with and the system path) |

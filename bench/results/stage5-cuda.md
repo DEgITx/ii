@@ -1,4 +1,4 @@
-# The CUDA and TensorRT backends: speed and accuracy (stages 5.3-5.6)
+# The CUDA and TensorRT backends: speed and accuracy (stages 5.3-5.7)
 
 `ii bench <model> --repeat 100` (CPU: 20-30 runs), median latency of one run, after warm-up runs. A run includes
 copying the inputs to the GPU and the outputs back (pageable host memory) and runs the plan the planner chose with
@@ -248,3 +248,63 @@ and a few products whose weights fill what is left of the limit run on the GPU b
 gains steadily with every megabyte; prompts lose most of the GPU's advantage
 as soon as any layer runs on the CPU, which computes 512 tokens 27× slower — copying the CPU layers' weights to the
 GPU for large prompts (as llama.cpp does) is left for later.
+
+## Language models: fewer kernels and int8 tensor cores (stage 5.7)
+
+`ii bench model.gguf --llm -r 8 --kv-type f16` with ii-cuda as in stage 5.4 (same machine, driver and llama.cpp
+release; llama.cpp's figures are those of the stage 5.4 table), tokens per second:
+
+| model | test | ii 5.4 | ii 5.7 | llama.cpp | ii / llama.cpp |
+|---|---|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct q4_k_m | pp512 | 57 580 | 63 837 | 63 374 | 1.01 |
+| | tg128 | 569 | 874 | 874 | 1.00 |
+| Qwen3-0.6B q8_0 | pp512 | 39 184 | 45 878 | 50 886 | 0.90 |
+| | tg128 | 380 | 638 | 677 | 0.94 |
+| TinyLlama-1.1B-Chat q4_k_m | pp512 | 31 255 | 31 635 | 41 537 | 0.76 |
+| | tg128 | 508 | 667 | 759 | 0.88 |
+| Llama-3.2-1B-Instruct q4_k_m | pp512 | 32 019 | 34 657 | 44 639 | 0.78 |
+| | tg128 | 510 | 634 | 720 | 0.88 |
+| gemma-3-1b-it q4_k_m | pp512 | 22 277 | 35 488 | 41 016 | 0.87 |
+| | tg128 | 334 | 476 | 517 | 0.92 |
+| Qwen2.5-0.5B-Instruct f16 | pp512 | 36 106 | 37 167 | 78 478 | 0.47 |
+| | tg128 | 432 | 591 | 593 | 1.00 |
+
+Generating a token (GPU time per token from CUPTI activity records, 128 tokens from an empty cache of 1024):
+
+| model | 5.4: GPU busy, kernels | 5.7: GPU busy, kernels | wall time per token |
+|---|---:|---:|---:|
+| Qwen2.5-0.5B q4_k_m | 1442 µs, 496 | 1022 µs, 244 | 1763 → 1257 µs |
+| Llama-3.2-1B q4_k_m | 1747 µs, 336 | 1463 µs, 168 | 2002 → 1672 µs |
+
+What changed (`docs/architecture.md` §12, part 5.7):
+
+- **A layer in fewer kernels.** After planning, the projections of a layer become `fused_linear` nodes: q / k / v
+  with the rms norm before them in one matrix-vector kernel per weight type (the norm scales the dot products at the
+  end, its sums of squares accumulated while x is read), the output and down projections with the residual
+  addition, gate and up with `silu(gate) * up` in one kernel. The KV-cache writes take the rope and the cast to f16
+  with them (`fused_cache_update`). A decoding step of Qwen2.5-0.5B launches 244 kernels instead of 496; the gaps
+  between kernels of the recorded step shrink with them.
+- **Decoding attention** was 9-15 µs per layer whatever the number of keys (chains of dependent memory accesses and
+  64-bit divisions in a block of a few warps; measured with clock64 checkpoints). The new kernel issues all loads
+  of a step at once, keeps two query rows per block and one step of 128 keys per split: 3.4 µs plus the merge (which
+  returns at once when one split holds all keys in use) at 128 keys, against 5.9 µs (kernel and merge) for
+  llama.cpp's `flash_attn_ext_vec` on the same shapes.
+- **Prompts on int8 tensor cores** (MMQ): block-quantized products quantize x to int8 per 32 elements once per
+  fused node and multiply on `mma.sync` int8 instead of decoding the weights to f16 for cuBLASLt (which ran at
+  ~105 TFLOP/s, 88% of the GPU's f16 peak with f32 accumulation, plus the decoding and the conversion of x). The
+  kernels reach 70-100 TOPS on the shapes of these models (int8 peak of the GPU: ~460 TOPS with `mma.sync`;
+  llama.cpp's MMQ reaches about 130 on them): with the attention and the fusions, prompts gain 1-17% (gemma-3, whose
+  heads of 256 now run on the new attention kernel, 59%), and the Llama-like models stay at 0.76-0.78 of llama.cpp.
+  `cuda.mmq=0` returns to the f16 path. Prompts with an f16 KV cache round q and the probabilities to
+  f16 in the attention as well (one tensor-core product instead of two).
+- **Precision.** Decoding is unchanged: it still multiplies f32 activations. Prompts now quantize activations like
+  ii-cpu and llama.cpp: against ii-ref (f32 activations,
+  dequantized weights) the logits of Qwen2.5-0.5B q4_k_m differ by a mean KL divergence of 1.6e-3 on the GPU and
+  3.8e-3 on the CPU (3.4e-6 on the GPU with `cuda.mmq=0`), Qwen3-0.6B q8_0 by 1.2e-2 and 1.1e-2. Hugging Face
+  models (bf16 weights) do not use MMQ: `scripts/llm_tests.py --suite nightly` on the GPU still gives logits within
+  8.2e-6 of transformers, equal greedy generations and TinyLlama's perplexity 9.1393.
+
+Left for later: the decoding products of Llama-like models read 64-72% of the memory bandwidth (llama.cpp ~75%;
+matrices of few features and long rows leave the GPU short of loads in flight), the MMQ kernels at about two thirds
+of llama.cpp's, the tensor-core attention of prompts (twice llama.cpp's time: scalar loads of the keys and values,
+tiles of 32 keys) and f16 models' prompts (two f16 parts of x per product, for f32 precision).

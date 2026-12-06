@@ -15,6 +15,7 @@ CudaBackend::CudaBackend(std::string name, std::unique_ptr<CudaDevice> device)
     register_gemm_kernels(*this);
     register_ops_kernels(*this);
     register_llm_kernels(*this);
+    register_fused_linear_kernels(*this);
 }
 
 Status CudaBackend::supports(const ir::Node& node) const {
@@ -136,6 +137,12 @@ create_cuda_backends(const Options& options, std::string_view library_path, std:
         if (!device.ok()) {
             logger.warning("ii-cuda: device {} skipped: {}", index, device.status().message());
             continue;
+        }
+        if ((*device)->kernel_arch() < 80 && (*device)->compute_capability() >= 80) {
+            logger.warning("ii-cuda: device {} ({}, compute capability {}) runs PTX built for {}: tensor-core kernels "
+                           "are off; add {}-real to CMAKE_CUDA_ARCHITECTURES",
+                           index, (*device)->info().name, (*device)->compute_capability(), (*device)->kernel_arch(),
+                           (*device)->compute_capability());
         }
         logger.debug("ii-cuda: device {}: {}, {} MB usable, {:.0f} GFLOP/s, {:.0f} GB/s; {}", index,
                      (*device)->info().name, (*device)->info().memory_bytes >> 20, (*device)->info().gflops,

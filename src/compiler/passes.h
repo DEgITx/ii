@@ -11,6 +11,7 @@
 #include "ir/graph.h"
 
 #include <cstddef>
+#include <span>
 
 namespace ii::compiler {
 
@@ -53,6 +54,26 @@ Result<std::size_t> fuse_patterns(ir::Graph& graph);
 /// cache. Extra inputs of the epilogue must have the shape of the result, one value per channel, or be scalars.
 /// Returns the number of fused convolutions.
 Result<std::size_t> fuse_conv_epilogue(ir::Graph& graph);
+
+/// Merges the linear products of a transformer layer into `fused_linear` nodes, so that a backend can compute them in
+/// fewer passes (decoding runs one kernel per node, and the time of short kernels is mostly their launch):
+///   - `linear` nodes of one input (q, k and v; gate and up) become one node with several products;
+///   - an rms_norm over the last dimension whose result only feeds them is computed by the node (the norm before
+///     the projections);
+///   - an elementwise operation (or fused chain) that alone reads all products becomes the node's epilogue (a
+///     residual addition after the output projection, silu(gate) * up), when its other inputs have the products'
+///     shape, one value per feature or are scalars.
+/// Only f32 inputs. The pass runs after planning: `accept(replaced, fused)` decides whether a fusion is kept (the
+/// replaced nodes run on one backend that implements the fused node); a rejected node is removed again. Returns the
+/// number of fused_linear nodes created.
+using LinearFusionAccept = FunctionRef<bool(std::span<ir::Node* const> replaced, ir::Node& fused)>;
+Result<std::size_t> fuse_linear(ir::Graph& graph, LinearFusionAccept accept);
+
+/// Merges the writes into KV caches with the operations producing what they write: slice_update(cache,
+/// cast(permute(rope(x)))) (each of rope, permute and cast optional, each result read only there) becomes
+/// `fused_cache_update`, one kernel instead of up to four. Runs after planning, like fuse_linear (`accept` decides).
+/// Returns the number of nodes created.
+Result<std::size_t> fuse_cache_updates(ir::Graph& graph, LinearFusionAccept accept);
 
 struct ElementwiseFusionOptions {
     int max_nodes = 24;   ///< operations per fused node

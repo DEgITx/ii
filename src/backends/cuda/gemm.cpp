@@ -728,6 +728,10 @@ Result<std::unique_ptr<Kernel>> create_conv(const ir::Node& node, const CudaDevi
 
 }  // namespace
 
+std::unique_ptr<Kernel> make_linear_kernel(const CudaDevice& device, bool widen, bool transpose_w) {
+    return std::make_unique<LinearKernel>(device, widen, transpose_w);
+}
+
 void register_gemm_kernels(CudaBackend& backend) {
     backend.add_kernel("matmul", create_matmul, check_matmul);
     backend.add_kernel("linear", create_linear, check_linear);

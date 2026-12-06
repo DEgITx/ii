@@ -132,6 +132,10 @@ std::int64_t quantized_panel_stride(QType type, std::int64_t k);
 Status check_quantized_matmul(const ir::Node& node);
 Result<std::unique_ptr<Kernel>> create_quantized_matmul(const ir::Node& node, const CpuConfig& config);
 
+/// The kernel of a `linear` or `matmul` node (gemm.cpp); used by fused_linear for its products.
+Status check_linear_node(const ir::Node& node);
+Result<std::unique_ptr<Kernel>> create_linear_node(const ir::Node& node, const CpuConfig& config);
+
 // Registration of the kernel groups (one file each).
 void register_elementwise_kernels(CpuBackend& backend);
 void register_gemm_kernels(CpuBackend& backend);
@@ -140,5 +144,6 @@ void register_attention_kernels(CpuBackend& backend);
 void register_movement_kernels(CpuBackend& backend);
 void register_conv_kernels(CpuBackend& backend);
 void register_llm_kernels(CpuBackend& backend);
+void register_fused_linear_kernels(CpuBackend& backend);
 
 }  // namespace ii::cpu

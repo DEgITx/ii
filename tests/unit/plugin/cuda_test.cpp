@@ -440,10 +440,10 @@ TEST(Cuda, KernelErrorsReachTheCaller) {
 
 // --- Language model operations ----------------------------------------------------------------------------------
 
-/// Weights [n, k] of `dtype`: normal values, quantized for block types.
-Tensor weights(DType dtype, std::int64_t n, std::int64_t k, std::uint32_t seed) {
+/// Weights [n, k] of `dtype`: normal values (standard deviation `scale`), quantized for block types.
+Tensor weights(DType dtype, std::int64_t n, std::int64_t k, std::uint32_t seed, float scale = 1.0f) {
     std::mt19937 rng(seed);
-    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::normal_distribution<float> normal(0.0f, scale);
     std::vector<float> values(static_cast<std::size_t>(n * k));
     for (float& v : values) {
         v = normal(rng);
@@ -456,10 +456,29 @@ Tensor weights(DType dtype, std::int64_t n, std::int64_t k, std::uint32_t seed) 
     return Tensor::from(std::span<const float>(values), Shape{n, k}).value().to(dtype).value();
 }
 
+/// x [1, rows, k] whose blocks of 32 quantize to int8 without loss (integers in [-127, 127] times 2^-6, each block
+/// reaching 127): products on int8 tensor cores then match the reference to f32 rounding.
+Tensor q8_exact_input(std::int64_t rows, std::int64_t k, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> value(-127, 127);
+    Tensor x = Tensor::empty(DType::kF32, Shape{1, rows, k}).value();
+    auto values = x.values<float>();
+    for (std::int64_t i = 0; i < rows * k; ++i) {
+        values[static_cast<std::size_t>(i)] = static_cast<float>(i % 32 == 5 ? 127 : value(rng)) / 64.0f;
+    }
+    return x;
+}
+
 Tensor scalar_i64(std::int64_t value) {
     Tensor t = Tensor::empty(DType::kI64, Shape{}).value();
     t.values<std::int64_t>()[0] = value;
     return t;
+}
+
+/// Weight types that prompts multiply on int8 tensor cores (compute capability 8.0+; the test GPU has it).
+bool mmq_type(DType dtype) {
+    return dtype == DType::kQ4_0 || dtype == DType::kQ4_1 || dtype == DType::kQ5_0 || dtype == DType::kQ5_1 ||
+           dtype == DType::kQ8_0 || dtype == DType::kQ4_K || dtype == DType::kQ5_K || dtype == DType::kQ6_K;
 }
 
 TEST(Cuda, WeightProductsMatchTheReference) {
@@ -486,11 +505,115 @@ TEST(Cuda, WeightProductsMatchTheReference) {
                 b.output("y", linear(x, w, bias_var));
                 b.output("z", matmul(x, w, false, true));
                 const Model model = Model::from_builder(context, std::move(b)).value();
-                const bool rounded = rows > kGemvRowsForTests && is_block_quantized(dtype);
+                // From 9 rows: the common block-quantized types run on int8 tensor cores with x quantized to int8 per
+                // 32 elements (inputs that quantize without loss: exact), the other ones on cuBLASLt with x rounded to
+                // f16 (wider tolerance).
+                const bool int8 = rows > kGemvRowsForTests && mmq_type(dtype);
+                const bool rounded = rows > kGemvRowsForTests && is_block_quantized(dtype) && !int8;
                 const ii_test::Tolerance tolerance =
                     rounded ? ii_test::Tolerance{5e-3, 5e-2} : ii_test::Tolerance{1e-4, 1e-3};
-                expect_cuda_matches_reference(model, {ii_test::random_tensor(DType::kF32, Shape{1, rows, k}, 3)},
-                                              {"ii-cuda"}, tolerance);
+                const Tensor input =
+                    int8 ? q8_exact_input(rows, k, 3) : ii_test::random_tensor(DType::kF32, Shape{1, rows, k}, 3);
+                expect_cuda_matches_reference(model, {input}, {"ii-cuda"}, tolerance);
+            }
+        }
+    }
+}
+
+TEST(Cuda, TransformerLayerProductsAreFused) {
+    // The projections of a transformer layer become fused_linear nodes after planning (q, k and v with the norm before
+    // them; the output projection with the residual addition; gate and up with the norm and silu(gate) * up; the down
+    // projection with the residual addition), decoded by the fused matrix-vector kernel (one launch per weight type,
+    // here q / k / v of two types) or, from 9 rows, by the norm, the product kernels and a generated epilogue.
+    II_CUDA_CONTEXT(context);
+    struct Variant {
+        DType qk, v, gate_up, down;
+        bool gelu;
+    };
+    const Variant variants[] = {{DType::kQ4_K, DType::kQ6_K, DType::kQ4_K, DType::kQ6_K, false},
+                                {DType::kQ5_0, DType::kQ5_0, DType::kQ8_0, DType::kF16, true},
+                                {DType::kBF16, DType::kQ4_0, DType::kQ4_K, DType::kQ5_K, false}};
+    const std::int64_t k = 256;
+    const float scale = 0.0625f;  // 1 / sqrt(k), like trained weights: activations of order 1
+    for (const Variant& variant : variants) {
+        for (const std::int64_t rows : {1, 3, 8, 40}) {
+            SCOPED_TRACE(std::format("{} / {} / {} / {}{} rows {}", to_string(variant.qk), to_string(variant.v),
+                                     to_string(variant.gate_up), to_string(variant.down), variant.gelu ? " gelu" : "",
+                                     rows));
+            GraphBuilder b("g");
+            const Var x = b.input("x", DType::kF32, {1, rows, k});
+            const Var norm = b.constant(ii_test::random_tensor(DType::kF32, Shape{k}, 21, 0.5, 1.5));
+            const Var h = rms_norm(x, norm, -1, 1e-5);
+            const Var q = linear(h, b.constant(weights(variant.qk, 256, k, 1, scale)),
+                                 b.constant(ii_test::random_tensor(DType::kF32, Shape{256}, 22)));
+            const Var kk = linear(h, b.constant(weights(variant.qk, 32, k, 2, scale)));
+            const Var v = linear(h, b.constant(weights(variant.v, 32, k, 3, scale)));
+            const Var o = linear(q, b.constant(weights(variant.down, k, 256, 4, scale)));
+            const Var r = x + o;
+            const Var h2 = rms_norm(r, norm, -1, 1e-5);
+            const Var gate = linear(h2, b.constant(weights(variant.gate_up, 512, k, 5, scale)));
+            const Var up = linear(h2, b.constant(weights(variant.gate_up, 512, k, 6, scale)));
+            const Var act = variant.gelu ? gelu(gate, true) : silu(gate);
+            const Var d = linear(act * up, b.constant(weights(variant.down, k, 512, 7, scale)));
+            b.output("y", r + d);
+            b.output("k", kk);
+            b.output("v", v);
+            const Model model = Model::from_builder(context, std::move(b)).value();
+            CompileOptions options;
+            options.backends = {"ii-cuda"};
+            const std::string plan = model.compile(options).value().describe();
+            std::size_t fused = 0;
+            for (std::size_t at = plan.find("fused_linear"); at != std::string::npos;
+                 at = plan.find("fused_linear", at + 1)) {
+                ++fused;
+            }
+            EXPECT_EQ(fused, 4u) << plan;
+            // From 9 rows, block-quantized weights multiply x quantized to int8 per 32 elements (or rounded to f16):
+            // through three chained products the error reaches ~0.1 of results of order 1 (the products themselves
+            // are checked exactly by WeightProductsMatchTheReference).
+            const bool rounded = rows > kGemvRowsForTests;
+            const ii_test::Tolerance tolerance =
+                rounded ? ii_test::Tolerance{2e-2, 0.15} : ii_test::Tolerance{1e-4, 1e-3};
+            expect_cuda_matches_reference(model, {ii_test::random_tensor(DType::kF32, Shape{1, rows, k}, 8)},
+                                          {"ii-cuda"}, tolerance);
+        }
+    }
+}
+
+TEST(Cuda, CacheWritesAreFused) {
+    // slice_update(cache, cast(permute(rope(x)))) runs as one fused_cache_update kernel (also without the rope and
+    // without the cast), written in place into the state.
+    II_CUDA_CONTEXT(context);
+    for (const DType cache_dtype : {DType::kF16, DType::kF32}) {
+        for (const bool interleaved : {false, true}) {
+            for (const std::int64_t s : {1, 5}) {
+                SCOPED_TRACE(std::format("{} interleaved {} positions {}", to_string(cache_dtype), interleaved, s));
+                GraphBuilder b("g");
+                const Var x = b.input("x", DType::kF32, {1, s, 2, 16});
+                const Var cos = b.input("cos", DType::kF32, {s, 1, 6});
+                const Var sin = b.input("sin", DType::kF32, {s, 1, 6});
+                const Var pos = b.input("pos", DType::kI64, {});
+                const Var k_cache = b.state("k", cache_dtype, {1, 2, 12, 16});
+                const Var v_cache = b.state("v", cache_dtype, {1, 2, 12, 16});
+                Var k = permute(rope(x, cos, sin, interleaved), {0, 2, 1, 3});
+                Var v = permute(x, {0, 2, 1, 3});
+                if (cache_dtype != DType::kF32) {
+                    k = cast(k, cache_dtype);
+                    v = cast(v, cache_dtype);
+                }
+                const Var k_all = slice_update(k_cache, k, pos, 2);
+                const Var v_all = slice_update(v_cache, v, pos, 2);
+                b.update_state(k_cache, k_all);
+                b.update_state(v_cache, v_all);
+                b.output("k", cast(k_all, DType::kF32));
+                b.output("v", cast(v_all, DType::kF32));
+                const Model model = Model::from_builder(context, std::move(b)).value();
+                CompileOptions options;
+                options.backends = {"ii-cuda"};
+                EXPECT_THAT(model.compile(options).value().describe(), HasSubstr("fused_cache_update"));
+                std::vector<Tensor> inputs = random_inputs(model, 4);
+                inputs.back() = scalar_i64(7 - s);
+                expect_cuda_matches_reference(model, inputs);
             }
         }
     }
@@ -581,6 +704,41 @@ const AttentionCase kAttentionCases[] = {
   output y = %y
 })",
      777},
+    {"decode, few keys of a long f16 cache, batch 2", R"(graph g {
+  input %q : f32[2, 8, 1, 128]
+  input %k : f16[2, 2, 600, 128]
+  input %v : f16[2, 2, 600, 128]
+  input %n : i64[]
+  %y : f32[2, 8, 1, 128] = sdpa(%q, %k, %v, _, %n) {causal = true}
+  output y = %y
+})",
+     3},
+    {"decode, sliding window over split keys (empty splits)", R"(graph g {
+  input %q : f32[1, 4, 1, 64]
+  input %k : f16[1, 1, 700, 64]
+  input %v : f16[1, 1, 700, 64]
+  input %n : i64[]
+  %y : f32[1, 4, 1, 64] = sdpa(%q, %k, %v, _, %n) {causal = true, window = 150}
+  output y = %y
+})",
+     650},
+    {"head sizes 20 and 12 (not multiples of 8)", R"(graph g {
+  input %q : f32[1, 4, 2, 20]
+  input %k : f32[1, 4, 9, 20]
+  input %v : f32[1, 4, 9, 12]
+  %y : f32[1, 4, 2, 12] = sdpa(%q, %k, %v) {causal = true}
+  output y = %y
+})",
+     -1},
+    {"short prompt, head size 256, f32 cache", R"(graph g {
+  input %q : f32[1, 8, 3, 256]
+  input %k : f32[1, 2, 300, 256]
+  input %v : f32[1, 2, 300, 256]
+  input %n : i64[]
+  %y : f32[1, 8, 3, 256] = sdpa(%q, %k, %v, _, %n) {causal = true}
+  output y = %y
+})",
+     260},
     {"sliding window and softcap, f16 cache", R"(graph g {
   input %q : f32[2, 4, 9, 16]
   input %k : f16[2, 2, 30, 16]

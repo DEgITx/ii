@@ -453,6 +453,14 @@ Result<std::unique_ptr<Kernel>> create_gemm(const ir::Node& node, const CpuConfi
 
 }  // namespace
 
+Status check_linear_node(const ir::Node& node) {
+    return check_gemm(node);
+}
+
+Result<std::unique_ptr<Kernel>> create_linear_node(const ir::Node& node, const CpuConfig& config) {
+    return create_gemm(node, config);
+}
+
 void register_gemm_kernels(CpuBackend& backend) {
     backend.add_kernel("matmul", create_gemm, check_gemm);
     backend.add_kernel("linear", create_gemm, check_gemm);

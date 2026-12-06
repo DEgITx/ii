@@ -13,6 +13,19 @@ namespace ii::cuda {
 
 inline constexpr int kThreads = 256;
 
+/// The architecture (__CUDA_ARCH__ / 10) `kernel` was compiled for as it runs on the current device: the device's own
+/// when the build has real code for it, otherwise that of the newest PTX not newer than the device, which the driver
+/// compiles at load time (code guarded by a newer __CUDA_ARCH__ is compiled out of it). 0 when it cannot run there.
+template <class Kernel>
+int code_arch_of(Kernel* kernel) {
+    cudaFuncAttributes attributes{};
+    if (cudaFuncGetAttributes(&attributes, reinterpret_cast<const void*>(kernel)) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return attributes.ptxVersion;
+}
+
 /// Blocks for a grid-stride loop over `n` items.
 inline unsigned blocks_for(std::int64_t n, int threads = kThreads) {
     const std::int64_t blocks = (n + threads - 1) / threads;

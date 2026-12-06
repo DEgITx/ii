@@ -753,6 +753,18 @@ Result<const ElementwiseModule*> compile_epilogue(const ir::Node& node, const Cu
     return module_for(*device, source);
 }
 
+Result<const ElementwiseModule*> compile_linear_epilogue(const ir::Node& node, const CudaDevice* device) {
+    Program program;
+    program.out_dtype = node.output()->dtype();
+    II_ASSIGN_OR_RETURN(program.storage, ops::parse_linear_epilogue(node));
+    II_TRY(add_graph(program));
+    II_ASSIGN_OR_RETURN(const std::string source, generate(program));
+    if (device == nullptr) {
+        return nullptr;
+    }
+    return module_for(*device, source);
+}
+
 void register_elementwise_kernels(CudaBackend& backend) {
     for (const char* op : {"neg",  "abs",     "sign", "exp",  "log",   "sqrt",  "rsqrt", "recip", "sin",  "cos",
                            "tanh", "sigmoid", "erf",  "relu", "floor", "ceil",  "round", "not",   "add",  "sub",

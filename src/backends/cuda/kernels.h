@@ -222,6 +222,55 @@ inline constexpr int kGemvRows = 8;
 cudaError_t weight_gemv(float* y, const float* x, const void* w, WeightType type, const float* bias, int rows,
                         std::int64_t n, std::int64_t k, cudaStream_t stream, int split = 0);
 
+/// Fused products of few rows (fused_linear while decoding): several weight matrices of one type and one x, with the
+/// rms norm of x and an epilogue folded in. Every matrix has rows of `k` elements.
+inline constexpr int kGemvMatrices = 4;
+struct GemvMatrix {
+    const void* w = nullptr;
+    const float* bias = nullptr;  ///< n elements, or null
+    float* y = nullptr;           ///< [rows, n] (unused by the gated epilogues)
+    std::int64_t n = 0;
+};
+enum class GemvEpilogue : int {
+    kNone,     ///< y_i = x w_i^T + bias_i for every matrix
+    kAdd,      ///< one matrix: y = x w^T + bias + residual
+    kSiluMul,  ///< two matrices (gate, up) of one size: out = silu(gate) * up
+    kGeluMul,  ///< the same with gelu (tanh approximation)
+};
+struct GemvParams {
+    const float* x = nullptr;  ///< [rows, k]
+    int rows = 1;
+    std::int64_t k = 0;
+    /// rms norm of every row of x first (x / sqrt(mean(x^2) + epsilon) * scale); `scale` may be null.
+    bool norm = false;
+    const float* scale = nullptr;
+    float epsilon = 0;
+    int count = 0;
+    GemvMatrix matrices[kGemvMatrices];
+    GemvEpilogue epilogue = GemvEpilogue::kNone;
+    const float* residual = nullptr;  ///< kAdd: [rows, n]
+    float* out = nullptr;             ///< kAdd, kSiluMul, kGeluMul: [rows, n]
+};
+/// `split`: warps per feature (1, 2 or 4), or 0 for a choice from the shape.
+cudaError_t weight_gemv_fused(const GemvParams& params, WeightType type, cudaStream_t stream, int split = 0);
+
+/// Products with many rows of x on int8 tensor cores (kernels_mmq.cu), for the weight types mmq_supported() accepts
+/// where the kernels run as compute capability `arch` (8.0 or newer; CudaDevice::kernel_arch(), not the device's own
+/// capability: PTX of an older architecture has the tensor-core instructions compiled out): x [rows, k] (k a multiple
+/// of 32) is first quantized to int8 per 32 elements (quantize_q8: q [rows, k], scales and scaled sums [rows, k / 32]);
+/// weight_mmq then computes y [m, n] (row stride ldy) = x w^T (+ bias).
+bool mmq_supported(WeightType type, int arch);
+/// The architecture the kernels of kernels_mmq.cu run as on the current device (code_arch_of, kernels_common.cuh).
+int mmq_code_arch();
+cudaError_t quantize_q8(std::int8_t* q, float* scales, float* sums, const float* x, std::int64_t rows, std::int64_t k,
+                        cudaStream_t stream);
+/// Products with few blocks of output split K over `mmq_splits(m, n, k)` blocks, whose partial results [splits, m, n]
+/// (f32, the workspace `partial`) are added by a second kernel; 1: no workspace.
+int mmq_splits(std::int64_t m, std::int64_t n, std::int64_t k);
+cudaError_t weight_mmq(float* y, std::int64_t ldy, const std::int8_t* xq, const float* scales, const float* sums,
+                       const void* w, WeightType type, const float* bias, std::int64_t m, std::int64_t n,
+                       std::int64_t k, float* partial, cudaStream_t stream);
+
 /// Splits f32 rows x [rows, k] into `count` (2 or 3) parts of `type` (f16 or bf16) whose sum is x / scale: parts
 /// [count, rows, k] (each part the rounding of what the previous ones left). With `scales` (f16), every row is first
 /// divided by a power of two (written to scales[row]) that brings its largest magnitude near 2^14: no overflow, and
@@ -266,6 +315,28 @@ struct SliceUpdateParams {
 };
 cudaError_t slice_update(void* y, const void* update, const SliceUpdateParams& params, cudaStream_t stream);
 
+/// A write into a KV cache (`fused_cache_update`): every element of x [dims] goes, after the optional rope (as in
+/// RopeParams, over x's dimensions) and the conversion to the cache's type, to cache[offset], offset = sum over the
+/// dimensions of index * dest_strides plus start * start_stride; `start` (a device scalar) must be within
+/// [0, axis_size - length]. One launch instead of rope, cast and slice_update.
+struct CacheUpdateParams {
+    int rank = 0;
+    std::int64_t dims[kMaxRank] = {};
+    std::int64_t dest_strides[kMaxRank] = {};
+    std::int64_t start_stride = 0;
+    std::int64_t axis_size = 0;  ///< of the cache
+    std::int64_t length = 0;     ///< positions written along the cache's axis
+    bool rope = false;
+    bool interleaved = false;
+    std::int64_t half = 0;
+    std::int64_t table_strides[kMaxRank] = {};  ///< of cos / sin over x's dimensions (0: broadcast)
+    const void* start = nullptr;
+    bool start64 = true;
+    DeviceError* error = nullptr;
+};
+cudaError_t cache_update(void* cache, Scalar cache_type, const void* x, Scalar x_type, const void* cos, const void* sin,
+                         const CacheUpdateParams& params, cudaStream_t stream);
+
 /// Scaled dot-product attention (the `sdpa` operation) for contiguous q [B, H, Sq, D], k [B, Hkv, Skv, D],
 /// v [B, Hkv, Skv, Dv], out [B, H, Sq, Dv] with D, Dv <= 256: one pass over the keys with an online softmax
 /// (flash attention); the scores are never stored. Short queries (decoding) split the keys over several blocks
@@ -282,7 +353,7 @@ struct AttentionParams {
     int mask_kind = 0;                  ///< 0: none, 1: bool (true = attend), 2: additive (q's type)
     std::int64_t mask_strides[4] = {};  ///< element strides over [B, H, Sq, Skv] (0: broadcast)
     DeviceError* error = nullptr;
-    int arch = 0;  ///< compute capability of the device, e.g. 120: prompts use tensor cores from 80
+    int arch = 0;  ///< CudaDevice::kernel_arch(), e.g. 120: prompts use tensor cores from 80
 };
 inline constexpr int kAttentionMaxHead = 256;
 /// Workspace bytes for the partial results of a split.
@@ -294,6 +365,8 @@ cudaError_t attention(void* out, const void* q, const void* k, const void* v, co
 /// The tensor-core kernel `attention` uses for prompts (kernels_flash.cu): compute capability 8.0, head sizes 64, 96
 /// or 128 (equal for keys and values).
 bool flash_attention_supported(const AttentionParams& params, Scalar q_type, Scalar kv_type, int arch);
+/// The architecture the kernels of kernels_flash.cu run as on the current device.
+int flash_code_arch();
 cudaError_t flash_attention(void* out, const void* q, const void* k, const void* v, const void* mask, Scalar q_type,
                             Scalar kv_type, const AttentionParams& params, cudaStream_t stream);
 

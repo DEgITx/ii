@@ -41,6 +41,46 @@ inline constexpr std::string_view kFusedElementwise = "fused_elementwise";
 /// channel, or a scalar); the result has the shape of the convolution and dtype `dtype`.
 inline constexpr std::string_view kFusedConv = "fused_conv";
 
+/// `fused_linear(x, operands...) {count, transpose_w, norm, epsilon, program, dtype}`: `count` linear products of one
+/// input, created by `compiler::fuse_linear` (the projections of a transformer layer):
+///   - with `norm = "rms"`, x is first rms-normalized over its last dimension (operand 0: the scale, may be absent);
+///   - then product i is linear(x, w_i, bias_i) (operands w_0, bias_0, w_1, bias_1, ...; biases may be absent);
+///   - without a program the node has `count` outputs, the products; with one, the products feed an elementwise
+///     epilogue (program inputs c_0 ... c_{count-1}, then the extra inputs e_0 ...: the operands after the products),
+///     whose result (dtype `dtype`, the shape of the products) is the only output: a residual addition, or
+///     silu(gate) * up.
+/// Extra inputs have the products' shape, one value per output feature ([n]), or are scalars. Backends that do not
+/// implement the operation get its decomposition: rms_norm, linear and the program's operations.
+inline constexpr std::string_view kFusedLinear = "fused_linear";
+
+/// The operands of a `fused_linear` node.
+struct FusedLinearLayout {
+    int count = 0;      ///< products
+    bool norm = false;  ///< x is rms-normalized first
+    double epsilon = 0;
+    bool transpose_w = true;
+    int extras = 0;  ///< extra inputs of the epilogue
+    bool epilogue = false;
+
+    /// Input indices: the norm's scale (when `norm`; may be absent), weight and bias of product i, extra input j.
+    int scale() const noexcept { return 1; }
+    int weight(int i) const noexcept { return 1 + (norm ? 1 : 0) + 2 * i; }
+    int bias(int i) const noexcept { return weight(i) + 1; }
+    int extra(int j) const noexcept { return weight(count) + j; }
+};
+
+/// The layout of a `fused_linear` node's operands (checked against its number of inputs).
+Result<FusedLinearLayout> fused_linear_layout(const Attributes& attrs, int num_inputs);
+
+/// Parses the epilogue program of a `fused_linear` node and checks it against the node's products and extra inputs.
+Result<std::unique_ptr<ir::Graph>> parse_linear_epilogue(const ir::Node& node);
+
+/// `fused_cache_update(cache, x, start, cos?, sin?) {axis, perm, rope, interleaved}`: a write into a KV cache, created
+/// by `compiler::fuse_cache_updates`: slice_update(cache, cast(permute(rope(x, cos, sin), perm)), start, axis), the
+/// rope applied when `rope` is set, the permutation when `perm` is not empty, and the cast to the cache's dtype when
+/// x has another. Like slice_update the result is the updated cache (backends write it in place).
+inline constexpr std::string_view kFusedCacheUpdate = "fused_cache_update";
+
 /// `transfer(x) {from, to}`: copies a value from the memory of device `from` to device `to` (names as printed by
 /// `to_string(Device)`, e.g. "cpu", "cuda:0"). Inserted by the compiler when the planner places a value and a node
 /// reading it on different devices; executed by the runtime itself, not by a backend.

@@ -220,6 +220,114 @@ TEST(PassesTest, FusesConvolutionEpilogues) {
     EXPECT_THAT(graph->to_text(), HasSubstr("relu("));
 }
 
+TEST(PassesTest, FusesLinearProducts) {
+    // A transformer layer: the norm and q / k, the output projection and the residual addition, the norm and gate /
+    // up with silu(gate) * up, the down projection and the residual addition.
+    auto graph = parse(R"(graph {
+      input %h : f32[N, 8]
+      input %g : f32[8]
+      input %wq : f32[6, 8]
+      input %bq : f32[6]
+      input %wk : f32[4, 8]
+      input %wo : f32[8, 6]
+      input %wg : f32[5, 8]
+      input %wu : f32[5, 8]
+      input %wd : f32[8, 5]
+      %n : f32[N, 8] = rms_norm(%h, %g) {epsilon = 0.00001}
+      %q : f32[N, 6] = linear(%n, %wq, %bq)
+      %k : f32[N, 4] = linear(%n, %wk)
+      %o : f32[N, 8] = linear(%q, %wo)
+      %r : f32[N, 8] = add(%h, %o)
+      %n2 : f32[N, 8] = rms_norm(%r, %g)
+      %gate : f32[N, 5] = linear(%n2, %wg)
+      %up : f32[N, 5] = linear(%n2, %wu)
+      %s : f32[N, 5] = silu(%gate)
+      %m : f32[N, 5] = mul(%s, %up)
+      %d : f32[N, 8] = linear(%m, %wd)
+      %y : f32[N, 8] = add(%r, %d)
+      output y = %y
+      output k = %k
+    })");
+    EXPECT_EQ(compiler::fuse_elementwise(*graph).value(), 1u);  // silu + mul
+    const auto accept_all = [](std::span<ir::Node* const>, ir::Node&) { return true; };
+    EXPECT_EQ(compiler::fuse_linear(*graph, accept_all).value(), 4u);
+    ASSERT_TRUE(graph->verify().ok()) << graph->verify().to_string();
+    std::string text = graph->to_text();
+    EXPECT_THAT(text, Not(HasSubstr("= linear(")));
+    EXPECT_THAT(text, Not(HasSubstr("= rms_norm(")));
+    EXPECT_THAT(text, HasSubstr("%q : f32[N, 6], %k : f32[N, 4] = fused_linear(%h, %g, %wq, %bq, %wk, _)"));
+    EXPECT_THAT(text, HasSubstr("%r : f32[N, 8] = fused_linear(%q, %wo, _, %h)"));
+    EXPECT_THAT(text, HasSubstr("%m : f32[N, 5] = fused_linear(%r, %g, %wg, _, %wu, _)"));
+    EXPECT_THAT(text, HasSubstr("%y : f32[N, 8] = fused_linear(%m, %wd, _, %r)"));
+    // Rejected fusions leave the graph as it was; decomposition restores the operations.
+    EXPECT_EQ(
+        compiler::decompose(*graph, [](const ir::Node& node) { return node.op_name() == "fused_linear"; }).value(), 4u);
+    ASSERT_TRUE(graph->verify().ok());
+    text = graph->to_text();
+    EXPECT_THAT(text, HasSubstr("rms_norm("));
+    EXPECT_THAT(text, HasSubstr("silu("));
+    EXPECT_EQ(compiler::fuse_linear(*graph, [](std::span<ir::Node* const>, ir::Node&) { return false; }).value(), 0u);
+    ASSERT_TRUE(graph->verify().ok());
+    EXPECT_EQ(graph->to_text(), text);
+}
+
+TEST(PassesTest, LinearFusionKeepsSharedValues) {
+    auto graph = parse(R"(graph {
+      input %x : f32[2, 8]
+      input %g : f32[8]
+      input %w : f32[3, 8]
+      input %b : f32[3]
+      %n : f32[2, 8] = rms_norm(%x, %g)
+      %a : f32[2, 3] = linear(%n, %w)
+      %late : f32[3] = neg(%b)
+      %c : f32[2, 3] = linear(%x, %w, %late)
+      %e : f32[2, 3] = add(%c, %c)
+      output n = %n
+      output a = %a
+      output e = %e
+    })");
+    const auto accept_all = [](std::span<ir::Node* const>, ir::Node&) { return true; };
+    // The norm's result is a graph output (not folded) and %a has no epilogue: it stays a linear. %c with %e (an
+    // epilogue reading the product twice) is fused, with its computed bias.
+    EXPECT_EQ(compiler::fuse_linear(*graph, accept_all).value(), 1u);
+    ASSERT_TRUE(graph->verify().ok()) << graph->verify().to_string();
+    const std::string text = graph->to_text();
+    EXPECT_THAT(text, HasSubstr("%a : f32[2, 3] = linear(%n, %w)"));
+    EXPECT_THAT(text, HasSubstr("%e : f32[2, 3] = fused_linear(%x, %w, %late)"));
+}
+
+TEST(PassesTest, FusesCacheUpdates) {
+    auto graph = parse(R"(graph {
+      input %x : f32[1, S, 2, 8]
+      input %cos : f32[S, 1, 3]
+      input %sin : f32[S, 1, 3]
+      input %pos : i64[]
+      state %k : f16[1, 2, 16, 8]
+      state %v : f32[1, 2, 16, 8]
+      %r : f32[1, S, 2, 8] = rope(%x, %cos, %sin)
+      %p : f32[1, 2, S, 8] = permute(%r) {perm = [0, 2, 1, 3]}
+      %c : f16[1, 2, S, 8] = cast(%p) {to = f16}
+      %ka : f16[1, 2, 16, 8] = slice_update(%k, %c, %pos) {axis = 2}
+      %vp : f32[1, 2, S, 8] = permute(%x) {perm = [0, 2, 1, 3]}
+      %va : f32[1, 2, 16, 8] = slice_update(%v, %vp, %pos) {axis = 2}
+      update %k = %ka
+      update %v = %va
+      output k = %ka
+      output v = %va
+    })");
+    const auto accept_all = [](std::span<ir::Node* const>, ir::Node&) { return true; };
+    EXPECT_EQ(compiler::fuse_cache_updates(*graph, accept_all).value(), 2u);
+    ASSERT_TRUE(graph->verify().ok()) << graph->verify().to_string();
+    const std::string text = graph->to_text();
+    EXPECT_THAT(text, HasSubstr("%ka : f16[1, 2, 16, 8] = fused_cache_update(%k, %x, %pos, %cos, %sin) {axis = 2, "
+                                "interleaved = false, perm = [0, 2, 1, 3], rope = true}"));
+    EXPECT_THAT(text, HasSubstr("%va : f32[1, 2, 16, 8] = fused_cache_update(%v, %x, %pos) {axis = 2, "
+                                "interleaved = false, perm = [0, 2, 1, 3], rope = false}"));
+    EXPECT_THAT(text, HasSubstr("update %k = %ka"));
+    EXPECT_EQ(compiler::decompose(*graph, [](const ir::Node&) { return true; }).value() > 0, true);
+    ASSERT_TRUE(graph->verify().ok()) << graph->verify().to_string();
+}
+
 TEST(PassesTest, DecompositionKeepsTypes) {
     auto graph = parse(R"(graph {
       input %q : f32[B, 4, S, 8]
@@ -307,6 +415,30 @@ const DecompositionCase kDecompositionCases[] = {
      "graph { input %q : f32[B, 4, S, 8]\n input %k : f32[B, 2, T, 8]\n input %v : f32[B, 2, T, 8]\n %y : f32[B, 4, "
      "S, 8] = sdpa(%q, %k, %v, _) {causal = true, scale = 0.3}\n output y = %y }",
      {{2, 4, 3, 8}, {2, 2, 5, 8}, {2, 2, 5, 8}}},
+    {"fused_linear_norm_products",
+     "graph { input %x : f32[N, 8]\n input %g : f32[8]\n input %w0 : f32[6, 8]\n input %b0 : f32[6]\n input %w1 : "
+     "f32[4, 8]\n input %w2 : f32[4, 8]\n %y0 : f32[N, 6], %y1 : f32[N, 4], %y2 : f32[N, 4] = fused_linear(%x, %g, "
+     "%w0, %b0, %w1, _, %w2, _) {count = 3, norm = \"rms\", epsilon = 0.00001, dtype = f32}\n output y0 = %y0\n "
+     "output y1 = %y1\n output y2 = %y2 }",
+     {{3, 8}, {8}, {6, 8}, {6}, {4, 8}, {4, 8}}},
+    {"fused_linear_residual_and_broadcasts",
+     "graph { input %x : f32[2, N, 8]\n input %w : f32[5, 8]\n input %r : f32[2, N, 5]\n input %f : f32[5]\n input "
+     "%s : f32[]\n %y : f32[2, N, 5] = fused_linear(%x, %w, _, %r, %f, %s) {count = 1, dtype = f32, program = "
+     "\"graph epilogue {\\n input %c0 : f32[2, N, 5]\\n input %e0 : f32[2, N, 5]\\n input %e1 : f32[5]\\n input %e2 "
+     ": f32[]\\n %a : f32[2, N, 5] = add(%c0, %e0)\\n %b : f32[2, N, 5] = mul(%a, %e1)\\n %y : f32[2, N, 5] = "
+     "add(%b, %e2)\\n output y = %y\\n}\"}\n output y = %y }",
+     {{2, 3, 8}, {5, 8}, {2, 3, 5}, {5}, {}}},
+    {"fused_linear_gated",
+     "graph { input %x : f32[N, 8]\n input %wg : f32[6, 8]\n input %wu : f32[6, 8]\n %y : f32[N, 6] = "
+     "fused_linear(%x, _, %wg, _, %wu, _) {count = 2, norm = \"rms\", dtype = f32, program = \"graph epilogue {\\n "
+     "input %c0 : f32[N, 6]\\n input %c1 : f32[N, 6]\\n %s : f32[N, 6] = silu(%c0)\\n %y : f32[N, 6] = mul(%s, "
+     "%c1)\\n output y = %y\\n}\"}\n output y = %y }",
+     {{4, 8}, {6, 8}, {6, 8}}},
+    {"fused_cache_update",
+     "graph { input %c : f32[1, 2, 6, 8]\n input %x : f32[1, S, 2, 8]\n input %cos : f32[S, 1, 2]\n input %sin : "
+     "f32[S, 1, 2]\n const %p : i64[] = i64[] {2}\n %y : f32[1, 2, 6, 8] = fused_cache_update(%c, %x, %p, %cos, "
+     "%sin) {axis = 2, perm = [0, 2, 1, 3], rope = true, interleaved = true}\n output y = %y }",
+     {{1, 2, 6, 8}, {1, 3, 2, 8}, {3, 1, 2}, {3, 1, 2}}},
     {"sdpa_masks",
      "graph { input %q : f32[1, 2, 3, 4]\n input %k : f32[1, 2, 4, 4]\n input %v : f32[1, 2, 4, 4]\n input %m : "
      "f32[3, 4]\n %y : f32[1, 2, 3, 4] = sdpa(%q, %k, %v, %m)\n output y = %y }",

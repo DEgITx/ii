@@ -476,6 +476,51 @@ Result<Program> Model::compile(const CompileOptions& options) const {
     }
     II_TRY(runtime::claim_subgraphs(graph, program->plan, plan_backends, planner_options));
     II_TRY(check("partitioning for graph backends"));
+    if (options.fuse && !options.decompose_composites) {
+        // Linear products of one input, with the norm before them and the elementwise operation after them, and the
+        // writes into KV caches with the rope and cast before them, become one node where the plan puts them all on
+        // one backend that implements it (after planning, so that the planner keeps the freedom to split them, and
+        // after the graph backends took their parts).
+        std::unordered_map<const ir::Node*, std::pair<int, double>> planned;  // node -> backend, estimate
+        for (std::size_t n = 0; n < graph.nodes().size(); ++n) {
+            planned.emplace(graph.nodes()[n].get(),
+                            std::make_pair(program->plan.node_backend[n], program->plan.node_us[n]));
+        }
+        auto accept = [&](std::span<ir::Node* const> replaced, ir::Node& fused) {
+            const int backend = planned.at(replaced.front()).first;
+            double us = 0;
+            for (const ir::Node* node : replaced) {
+                const auto& [b, estimate] = planned.at(node);
+                if (b != backend) {
+                    return false;
+                }
+                us += estimate;
+            }
+            if (!plan_backends[static_cast<std::size_t>(backend)].backend->supports(fused).ok()) {
+                return false;
+            }
+            // The replaced nodes are erased once accepted: their entries go, so that a later node that gets one of
+            // their addresses does not find a stale entry.
+            for (const ir::Node* node : replaced) {
+                planned.erase(node);
+            }
+            planned.insert_or_assign(&fused, std::make_pair(backend, us));
+            return true;
+        };
+        II_ASSIGN_OR_RETURN(std::size_t fused, compiler::fuse_linear(graph, accept));
+        II_ASSIGN_OR_RETURN(const std::size_t writes, compiler::fuse_cache_updates(graph, accept));
+        fused += writes;
+        if (fused > 0) {
+            program->plan.node_backend.clear();
+            program->plan.node_us.clear();
+            for (const auto& node : graph.nodes()) {
+                const auto& [backend, us] = planned.at(node.get());
+                program->plan.node_backend.push_back(backend);
+                program->plan.node_us.push_back(us);
+            }
+        }
+        II_TRY(check("linear and cache update fusion"));
+    }
 
     // --- Kernels, created before transfers are inserted so that they see the constants they may capture ---
     std::unordered_map<const ir::Node*, NodeChoice> choices;

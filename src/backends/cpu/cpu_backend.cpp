@@ -88,6 +88,7 @@ CpuBackend::CpuBackend(CpuConfig config)
     register_movement_kernels(*this);
     register_conv_kernels(*this);
     register_llm_kernels(*this);
+    register_fused_linear_kernels(*this);
 }
 
 Status CpuBackend::supports(const ir::Node& node) const {

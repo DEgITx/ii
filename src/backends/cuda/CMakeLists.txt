@@ -20,10 +20,12 @@ if(NOT CMAKE_CUDA_COMPILER)
     return()
 endif()
 
-# Real code for the GPUs most likely in use plus PTX that newer GPUs compile at load time. Override with
-# -DCMAKE_CUDA_ARCHITECTURES=native (this machine's GPU only; fastest build).
+# Real code for the GPUs most likely in use plus PTX that other GPUs compile at load time: compute_75 for Turing and
+# compute_80 for the rest (A100, H100, ...), whose tensor-core kernels PTX of 7.5 lacks (CudaDevice::kernel_arch turns
+# them off where only older code runs). Override with -DCMAKE_CUDA_ARCHITECTURES=native (this machine's GPU only;
+# fastest build).
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "75-virtual;86-real;89-real;120-real")
+    set(CMAKE_CUDA_ARCHITECTURES "75-virtual;80-virtual;86-real;89-real;120-real")
 endif()
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
@@ -34,6 +36,7 @@ add_library(ii_cuda_kernels STATIC
     kernels_conv.cu
     kernels_flash.cu
     kernels_llm.cu
+    kernels_mmq.cu
     kernels_movement.cu
     kernels_norm.cu
     kernels_quant.cu
@@ -55,6 +58,7 @@ ii_add_backend_plugin(ii-backend-cuda SOURCES
     cuda_backend.cpp
     cuda_device.cpp
     elementwise.cpp
+    fused_linear.cpp
     gemm.cpp
     libraries.cpp
     llm.cpp
