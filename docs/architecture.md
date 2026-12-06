@@ -432,7 +432,9 @@ public:
   when a session first binds shapes, not when the program is compiled.
 - Shares the CUDA device, stream and memory domain with `ii-cuda`: a plan interleaves TensorRT engines with `ii-cuda`
   kernels without host round-trips. Engines run with memory from the session arena (`setDeviceMemoryV2`), one
-  execution context per engine and stream, and are recorded into CUDA graphs like ii-cuda's kernels.
+  execution context per engine and stream, and are recorded into CUDA graphs like ii-cuda's kernels. Without ii-cuda
+  the plugin provides the GPU's memory, page-locked host memory and streams itself, and its streams record CUDA graphs
+  too (`tensorrt.graphs`), so TensorRT alone runs as fast as next to ii-cuda.
 - Results are verified against `ii-ref` by the same differential tests as every other backend.
 
 ### Plugins
@@ -490,7 +492,10 @@ A composite node left alone on another device than all of its neighbours, where 
 decomposed and the graph planned again, so that its primitives run next to the neighbours (P3). With all backends on
 the host the plan is simply the fastest backend per node (ii-cpu, ii-ref for the rest). Part 5.4 added several
 starting points (step 4), free views in the cost model and autotuning of the device figures (step 7); part 5.5 the
-parts of graph backends (step 8). Policies come later.
+parts of graph backends (step 8). Part 5.6 compared the plans with plans made by hand (only the CPU, everything on
+ii-cuda, TensorRT with the CPU or with ii-cuda) on ResNet-50, MobileNetV2, YOLOv8n, BERT and three language models,
+and with layer splits under GPU memory limits: the planner's plan was as fast as the best of them within the spread of
+the measurements (`bench/results/stage5-cuda.md`). Policies come later.
 
 **Algorithm:**
 

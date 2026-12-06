@@ -23,7 +23,7 @@
 ├── workflows/
 │   ├── ci.yml          PR + push: lint, tier-1 build/test matrix, sanitizers, ISA matrix, fuzz smoke
 │   ├── android.yml     PR + push: Android NDK build, tests on emulator              (stage 2)
-│   ├── gpu.yml         self-hosted NVIDIA: ii-cuda, TensorRT differential tests      (stage 5)
+│   ├── gpu.yml         self-hosted NVIDIA: ii-cuda, TensorRT differential tests      (planned)
 │   ├── nightly.yml     schedule: real models, long fuzzing, benchmarks with history (stage 1+)
 │   ├── release.yml     tag v*: packages for all platforms, GitHub Release           (after stage 3)
 │   ├── docs.yml        master: Doxygen + docs site → GitHub Pages                     (stage 1)
@@ -97,7 +97,12 @@ and model tests (stage 3). Branch protection: PR required, linear history, requi
 - `avx512-sde`: the AVX-512 kernels on hosted runners without AVX-512 — the ii-cpu tests run under Intel SDE
   (`-spr`, `petarpetrovt/setup-sde`), where the ISA-parameterized tests include `avx512`.
 
-## 5. `gpu.yml` — self-hosted NVIDIA runner (stage 5)
+## 5. `gpu.yml` — self-hosted NVIDIA runner (planned)
+
+Not set up yet: stage 5 was closed without it. Until then the GPU tests run on the development machine — the whole
+suite with ii-cuda and TensorRT preferred and with the planner's own plans ([building guide](guides/building.md#the-cuda-backend)),
+`ii check-backends` — and the hosted runners exercise everything up to the device itself on simulated devices
+(`ii-test-remote`, built in and as a plugin). The plan for the runner:
 
 Runner: the development machine (Windows 11, RTX 5080, CUDA 13.2, TensorRT 10.16, MSVC), labels
 `[self-hosted, windows, x64, gpu, cuda, tensorrt]`. A Linux GPU runner (WSL2 or a second machine) can be added later.
@@ -154,7 +159,7 @@ Every release: full test suite on the packaged binaries, `SHA256SUMS`, build pro
 | 2 | done: `avx512-sde` (ii-cpu tests under Intel SDE), `android` (arm64-v8a build, x86_64 tests on an emulator through `scripts/android_run.py`), `generic` kernel variant tested on Linux. Moved: self-hosted runner for nightly benchmarks — with `nightly.yml` (stage 3) |
 | 3 | done: `onnx-conformance` (operator test cases of the `onnx` package on ii-ref and ii-cpu against `tests/onnx/expected_passes.txt`), `models` (MobileNetV2, YOLOv8n vs ONNX Runtime, YOLO example) in PR; `nightly.yml` with all models (ResNet-50, BERT-base) and 30-minute fuzzing of every target (ONNX and `.npy`/`.npz` fuzzers added). Moved: `release.yml` → v0.1, `abi-interop`, `docs.yml`, nightly benchmarks on the self-hosted runner |
 | 4 | done: unit tests with tiny random language models of six architectures against transformers (in every build), `models` in PR also asks Qwen2.5-0.5B-Instruct (GGUF q4_k_m) a question; nightly: Qwen2.5-0.5B and TinyLlama-1.1B against transformers (logits, greedy generation, perplexity) and TinyLlama q4_k_m (perplexity), 30-minute fuzzing of `fuzz_gguf` and `fuzz_tokenizer`; the `avx_vnni` and `neon_dotprod` kernel variants run in the ISA matrix and on Android |
-| 5 | `gpu.yml` (ii-cuda, TensorRT), GPU benchmarks, GPU plugin artifacts in releases |
+| 5 | done: every test once more on two simulated devices (`ii-test-remote`) and once more through the test-remote plugin (Windows MSVC Release, Linux GCC Debug). Moved: `gpu.yml` on the self-hosted runner (ii-cuda, TensorRT), GPU benchmarks, GPU plugin artifacts in releases |
 | 6+ | iOS, WebAssembly (Emscripten), Windows ARM64 (`windows-11-arm`), Vulkan (lavapipe software driver on hosted Linux), Metal on macOS |
 
 ## 9. Cost notes

@@ -601,10 +601,10 @@ TEST(TensorRT, EnginesAreCached) {
     std::filesystem::remove_all(platform::path_from_utf8(cache));
 }
 
-TEST(TensorRT, RecordedRunsUseNewInputs) {
-    // TensorRT engines and ii-cuda kernels in one recorded segment (a CUDA graph): every run computes with its own
-    // inputs and states, also after the shapes change and back.
-    II_TENSORRT_CONTEXT(context, {{"tensorrt.prefer", "1"}, {"cuda.prefer", "1"}}, true);
+/// Runs a model with a state, a TensorRT part and an operation TensorRT cannot compile (integer modulo) on
+/// `gpu_backends` many times — recorded runs (CUDA graphs) from the second run with the same shapes on — and compares
+/// every run with ii-ref.
+void expect_recorded_runs_match(const Context& context, const std::vector<std::string>& gpu_backends) {
     const Model model = Model::from_text(context, R"(graph g {
   input %x : f32[N, 16]
   input %w : f32[16, 16]
@@ -624,8 +624,7 @@ TEST(TensorRT, RecordedRunsUseNewInputs) {
 })")
                             .value();
     std::vector<Program> programs;
-    for (const std::vector<std::string>& backends :
-         {std::vector<std::string>{"ii-tensorrt", "ii-cuda"}, std::vector<std::string>{"ii-ref"}}) {
+    for (const std::vector<std::string>& backends : {gpu_backends, std::vector<std::string>{"ii-ref"}}) {
         CompileOptions options;
         options.backends = backends;
         programs.push_back(model.compile(options).value());
@@ -650,6 +649,19 @@ TEST(TensorRT, RecordedRunsUseNewInputs) {
         const Tensor expected = ref.output("y").value().contiguous().value();
         EXPECT_EQ(ii_test::compare(actual, expected, {1e-4, 1e-4}), "");
     }
+}
+
+TEST(TensorRT, RecordedRunsUseNewInputs) {
+    // TensorRT engines and ii-cuda kernels in one recorded segment (a CUDA graph): every run computes with its own
+    // inputs and states, also after the shapes change and back.
+    II_TENSORRT_CONTEXT(context, {{"tensorrt.prefer", "1"}, {"cuda.prefer", "1"}}, true);
+    expect_recorded_runs_match(context, {"ii-tensorrt", "ii-cuda"});
+}
+
+TEST(TensorRT, RecordedRunsWithoutIiCuda) {
+    // TensorRT's own queue records the engine's kernels too; the modulo runs on the CPU between recorded steps.
+    II_TENSORRT_CONTEXT(context);
+    expect_recorded_runs_match(context, {"ii-tensorrt", "ii-cpu", "ii-ref"});
 }
 
 TEST(TensorRT, SessionsRunConcurrently) {

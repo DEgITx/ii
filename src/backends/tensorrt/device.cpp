@@ -31,6 +31,26 @@ int attribute(cudaDeviceAttr attribute, int device) {
     return value;
 }
 
+/// An instantiated CUDA graph.
+class TrtRecording final : public backend::Recording {
+public:
+    TrtRecording(const TrtDevice& device, cudaGraphExec_t graph) noexcept : device_(device), graph_(graph) {}
+    ~TrtRecording() override {
+        if (device_.activate().ok()) {
+            cudaGraphExecDestroy(graph_);
+        }
+    }
+    TrtRecording(const TrtRecording&) = delete;
+    TrtRecording& operator=(const TrtRecording&) = delete;
+
+    const TrtDevice& device() const noexcept { return device_; }
+    cudaGraphExec_t graph() const noexcept { return graph_; }
+
+private:
+    const TrtDevice& device_;
+    cudaGraphExec_t graph_;
+};
+
 /// A CUDA stream of the device.
 class TrtQueue final : public backend::Queue {
 public:
@@ -64,6 +84,34 @@ public:
     Status synchronize() override { return check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize"); }
     void* native_handle() const noexcept override { return stream_; }
 
+    // CUDA graphs, as in ii-cuda: an engine's kernels are then launched with one call.
+    Status begin_recording() override {
+        if (!device_.graphs()) {
+            return Queue::begin_recording();
+        }
+        II_TRY(device_.activate());
+        // Thread-local mode: other threads (other sessions) may allocate memory meanwhile.
+        return check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+    }
+    Result<std::unique_ptr<backend::Recording>> end_recording() override {
+        II_TRY(device_.activate());
+        cudaGraph_t graph = nullptr;
+        II_TRY(check(cudaStreamEndCapture(stream_, &graph), "cudaStreamEndCapture"));
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t error = cudaGraphInstantiate(&exec, graph, 0);
+        cudaGraphDestroy(graph);
+        II_TRY(check(error, "cudaGraphInstantiate"));
+        return std::unique_ptr<backend::Recording>(std::make_unique<TrtRecording>(device_, exec));
+    }
+    Status replay(const backend::Recording& recording) override {
+        const auto* own = dynamic_cast<const TrtRecording*>(&recording);
+        if (own == nullptr || &own->device() != &device_) {
+            return errors::internal("a recording of another device");
+        }
+        II_TRY(device_.activate());
+        return check(cudaGraphLaunch(own->graph(), stream_), "cudaGraphLaunch");
+    }
+
 private:
     const TrtDevice& device_;
     cudaStream_t stream_;
@@ -74,6 +122,7 @@ private:
 Result<std::unique_ptr<TrtDevice>> TrtDevice::create(int index, const Options& options) {
     std::unique_ptr<TrtDevice> device(new TrtDevice());
     device->index_ = index;
+    device->graphs_ = options.graphs;
     II_TRY(device->activate());
     cudaDeviceProp properties{};
     II_TRT_CUDA_TRY(cudaGetDeviceProperties(&properties, index));

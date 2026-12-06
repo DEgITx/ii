@@ -183,6 +183,7 @@ Options (`ContextOptions::plugin_options` or `II_PLUGIN_OPTIONS=key=value;key=va
 | `tensorrt.library_path` | a directory with `nvinfer_10.dll` / `libnvinfer.so.10` (searched before `TENSORRT_ROOT`, the TensorRT the plugin was built with and the system path) |
 | `tensorrt.tf32` | `1`: f32 products may use TF32 tensor cores |
 | `tensorrt.prefer` | `1`: TensorRT gets every part of the GPU's work it can compile (tests) |
+| `tensorrt.graphs` | `0`: no CUDA graphs when TensorRT runs without ii-cuda (with ii-cuda, `cuda.graphs` decides) |
 | `tensorrt.cache` | the engine cache directory; default `tensorrt` in ii's cache directory; `none`: no cache |
 | `tensorrt.level` | TensorRT's builder optimization level, 0-5 (default 3) |
 | `tensorrt.profile` | ranges of symbolic dimensions, e.g. `N=1:8:64,S=1:128:512` (min:opt:max) |

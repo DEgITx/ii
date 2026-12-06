@@ -198,8 +198,10 @@ OpenBLAS — в `bench/results/`.
 
 ## Этап 5 — Мульти-бэкэнд: ii-cuda + TensorRT
 
-> **Статус: части 5.1–5.5 реализованы** (планировщик, домены памяти, плагины, основа `ii-cuda`, LLM на `ii-cuda`,
-> TensorRT; часть 5.6 — дальше).
+> **Статус: реализован** (части 5.1–5.6: планировщик, домены памяти, плагины, основа `ii-cuda`, LLM на `ii-cuda`,
+> TensorRT, итоговое сравнение). Локально проверен на Windows с RTX 5080 (MSVC Release и Debug, MinGW GCC и Clang с
+> плагинами MSVC); без GPU — в CI на симулированных устройствах. Self-hosted GPU-раннер в CI отложен (решение при
+> закрытии этапа): GPU-тесты запускаются локально.
 >
 > **5.1.** У бэкэнда появились
 > устройство с `DeviceInfo` (память, пики, канал до host), `DeviceApi` и очереди (`device.h`), оценка времени узла
@@ -317,6 +319,23 @@ OpenBLAS — в `bench/results/`.
 > `trtexec`, BERT медленнее на 3–8%, YOLOv8n на 8–15%: сеть ii отличается от той, что строит ONNX-парсер TensorRT —
 > [bench/results/stage5-cuda.md](../bench/results/stage5-cuda.md). Дальше: сравнить слои engine YOLOv8n и BERT с
 > парсером TensorRT, fp16/int8-режимы TensorRT, сборка плагина на Linux.
+>
+> **5.6.** Итог: планировщик против планов, составленных вручную (`--backends` и тестовые опции `cuda.prefer` /
+> `tensorrt.prefer`, отдающие бэкэнду всё, что он умеет): только CPU, всё на `ii-cuda`, TensorRT + CPU, TensorRT +
+> `ii-cuda`. На ResNet-50 (×2, ×16), MobileNetV2, YOLOv8n, BERT (2×32, 8×128) и LLM (Qwen2.5-0.5B q4_k_m и f16,
+> Llama-3.2-1B q4_k_m; pp512 и tg128) план планировщика не хуже лучшего ручного в пределах разброса замеров (1–2%):
+> CNN и BERT — один engine TensorRT, LLM — `ii-cuda` (отдать TensorRT куски между ядрами LLM — минус 2–15%). При
+> лимите памяти GPU ручные варианты — префиксы слоёв на CPU (как `-ngl` в llama.cpp); каждый, оставляющий на CPU
+> больше, медленнее, а планировщик заполняет лимит (Llama-3.2-1B, KV f16: 500 МБ — 447 из 450 МиБ, 152 ток/с;
+> 1 ГБ — 465; без лимита — 515). Найдено при сравнении: TensorRT без `ii-cuda` (память и очередь GPU от
+> плагина TensorRT) не записывал CUDA graph — ядра engine запускались по одному (ResNet-50 ×2: 1.67 мс против 1.46);
+> очередь плагина TensorRT теперь записывает и повторяет запуски (`tensorrt.graphs`), скорость сравнялась. Весь
+> набор тестов (1693; новый — записанные запуски TensorRT без `ii-cuda`) проходит в семи режимах MSVC Release, в
+> MSVC Debug (TensorRT, без плагинов), в MinGW GCC и Clang (без плагинов и с плагинами MSVC, TensorRT в приоритете).
+> Результаты — [bench/results/stage5-cuda.md](../bench/results/stage5-cuda.md). Перенесено: self-hosted GPU-раннер
+> в CI; для промптов при offload — копировать веса CPU-слоёв на GPU (как llama.cpp; сейчас любой слой на CPU отнимает
+> у промпта почти всё ускорение GPU); улучшения скорости из 5.4/5.5 (MMQ и слияния в LLM, свёртки `ii-cuda`, слои
+> engine YOLOv8n/BERT против ONNX-парсера, fp16/int8 TensorRT, плагин TensorRT на Linux).
 
 **Цель:** библиотека сама выбирает между CPU, собственными CUDA-ядрами и TensorRT и делит модель между устройствами.
 
@@ -328,7 +347,7 @@ OpenBLAS — в `bench/results/`.
   CUDA Graphs для decode; LLM на GPU с offload части слоёв на CPU.
 - **Плагин TensorRT**: трансляция партиций IR в `INetworkDefinition`, профили динамических форм, кэш движков на
   диске, общий домен памяти с `ii-cuda` (смешанные планы TRT + свои ядра без копий через host).
-- Self-hosted GPU-раннер в CI (машина с RTX 5080).
+- Self-hosted GPU-раннер в CI (машина с RTX 5080). — отложен
 - `ii check-backends`. ✅ (5.2)
 
 **Готово, когда:** дифференциальные тесты проходят для `ii-cuda` и TensorRT; модель, не помещающаяся в VRAM,
@@ -346,7 +365,7 @@ OpenBLAS — в `bench/results/`.
 | **5.3 ii-cuda: основа** ✅ | Плагин `ii-backend-cuda` (собирается там, где есть CUDA Toolkit; на Windows — MSVC как host-компилятор nvcc): устройство, память, потоки, события; cuBLASLt для matmul/linear (f32/f16/bf16), свои ядра поэлементных (NVRTC для фьюженных цепочек), редукций, softmax/норм, conv (im2col + GEMM), movement | дифференциальные тесты против ii-ref; ResNet-50, YOLOv8n, BERT работают на GPU; скорость измерена |
 | **5.4 ii-cuda: LLM** ✅ | Квантованный matmul (GGUF-типы, MMVQ для decode, MMQ/dequant + GEMM для prefill), attention (flash для prefill, split-K для decode), rope, KV-кэш на GPU, CUDA Graphs для decode; offload части слоёв на CPU; автотюнинг планов и параметров ядер с кэшем | логиты совпадают с CPU; модель больше VRAM (или с лимитом памяти) делится автоматически; сравнение с llama.cpp CUDA |
 | **5.5 TensorRT** ✅ | Плагин `ii-backend-tensorrt`: `claim()` подграфов, трансляция IR в `INetworkDefinition`, профили динамических форм, кэш движков на диске, общий домен памяти с `ii-cuda` (смешанные планы без копий через host) | дифференциальные тесты; ResNet-50 / BERT сравнены с `trtexec` |
-| **5.6 Итог** | Self-hosted GPU-раннер в CI; бенчмарк «планировщик против лучшего ручного плана» на ResNet-50, BERT, LLM; документация | критерии этапа выполнены |
+| **5.6 Итог** ✅ | Бенчмарк «планировщик против лучшего ручного плана» на ResNet-50, BERT, LLM; документация (self-hosted GPU-раннер в CI отложен) | критерии этапа выполнены |
 
 Решение по сборке: `ii-cuda` и TensorRT — плагины (отдельные DLL / .so). Ядро не зависит от библиотек CUDA при
 загрузке (их нет на машинах без NVIDIA), а nvcc на Windows требует MSVC, тогда как ядро собирается и MinGW;

@@ -71,7 +71,9 @@ Details: [building guide](docs/guides/building.md), [contributing](CONTRIBUTING.
 > OpenBLAS, operation fusion, profiler, Android), 3 (ONNX import, convolutions, `.npy`/`.npz`, images in the CLI,
 > YOLOv8 example, model tests against ONNX Runtime) and 4 (language models: GGUF and safetensors, quantized kernels
 > for AVX2 / AVX-VNNI / NEON dot products, KV cache, tokenizers, chat templates, `ii generate` / `chat` /
-> `perplexity` / `quantize`, results checked against transformers) are implemented. See
+> `perplexity` / `quantize`, results checked against transformers) and 5 (several backends: the device planner with
+> automatic layer offload, backend plugins with a C ABI, the CUDA backend `ii-cuda` for ONNX models and language
+> models, the TensorRT plugin, page-locked and device-resident inputs and outputs) are implemented. See
 > [architecture](docs/architecture.md), [OpSet reference](docs/opset.md), [roadmap](docs/roadmap.md) (in Russian),
 > [testing and benchmarks](docs/testing-and-benchmarks.md),
 > [CI/CD](docs/ci.md), [adding an operation](docs/guides/adding-an-op.md),

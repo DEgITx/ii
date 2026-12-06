@@ -6,6 +6,7 @@
 //   tensorrt.library_path  a directory with nvinfer (searched before TENSORRT_ROOT and the system path)
 //   tensorrt.tf32          "1": f32 products may use TF32 tensor cores
 //   tensorrt.prefer        "1": the planner gives the GPU everything and TensorRT every part it can compile (tests)
+//   tensorrt.graphs        "0": no CUDA graphs when TensorRT runs without ii-cuda
 //   tensorrt.cache         the engine cache directory ("none": none; default: tensorrt in ii's cache directory)
 //   tensorrt.level         the builder optimization level, 0-5 (default 3)
 //   tensorrt.profile       ranges of symbolic dimensions for the engines, e.g. "N=1:8:64,S=1:128:512" (min:opt:max)
@@ -22,6 +23,7 @@ ii::Result<ii::plugin::BackendList> create_backends(const ii::plugin::PluginHost
     ii::tensorrt::Options options;
     options.prefer = host.option("tensorrt.prefer") == "1";
     options.tf32 = host.option("tensorrt.tf32") == "1";
+    options.graphs = host.option("tensorrt.graphs") != "0";
     options.cache = host.option("tensorrt.cache");
     options.profile = host.option("tensorrt.profile");
     if (const std::string level = host.option("tensorrt.level"); !level.empty()) {

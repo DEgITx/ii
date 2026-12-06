@@ -35,6 +35,7 @@ namespace ii::tensorrt {
 struct Options {
     bool tf32 = false;    ///< f32 products may use TF32 tensor cores
     bool prefer = false;  ///< the planner gives the GPU everything and TensorRT every part it can compile (tests)
+    bool graphs = true;   ///< without ii-cuda: repeated runs are recorded as CUDA graphs and replayed
     std::string cache;    ///< engine cache directory; "none": none; empty: `<ii cache>/tensorrt`
     int level = 3;        ///< TensorRT builder optimization level (0-5)
     std::string profile;  ///< symbol ranges of the optimization profiles, e.g. "N=1:8:64,S=1:128:512" (min:opt:max)
@@ -55,6 +56,7 @@ public:
     int index() const noexcept { return index_; }
     int compute_capability() const noexcept { return compute_capability_; }
     const std::string& uuid() const noexcept { return uuid_; }
+    bool graphs() const noexcept { return graphs_; }
     /// Makes the device current on the calling thread.
     Status activate() const;
 
@@ -63,6 +65,7 @@ private:
 
     int index_ = 0;
     int compute_capability_ = 0;
+    bool graphs_ = true;
     std::string uuid_;
     backend::DeviceInfo info_;
 };
